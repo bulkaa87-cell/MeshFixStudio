@@ -422,6 +422,9 @@ pub const CONTACT_TOL: f64 = 5e-6;
 /// Faces of contacts within this many tolerances are marked for the
 /// winding union (CONTACT_LEFT).
 const LEFT_TOL: f64 = 10.0;
+/// Rounds of the contact guard (assemble, find the clusters that give new
+/// open or non-manifold edges, remove them). The last round is used as it is.
+const CONTACT_ROUNDS: usize = 24;
 /// Origin mark of a face of a contact pair that stays (no used cluster).
 const LEFT: u32 = u32::MAX - 1;
 
@@ -429,6 +432,14 @@ thread_local! {
     /// Faces (by position) of the contacts that the overlay did not replace.
     /// The winding union (arrange.rs) takes this set.
     pub static CONTACT_LEFT: std::cell::RefCell<std::collections::HashSet<[u64; 9]>> = Default::default();
+    /// T52: boxes (lo, hi) where a cluster that gives a new non-manifold
+    /// edge between two sheets on top of each other is not used. Set by the
+    /// second pass of stages::merge_bodies_winding. Empty: no such test.
+    pub static CONTACT_ZONES: std::cell::RefCell<Vec<(Vec3, Vec3)>> = Default::default();
+}
+
+fn in_zones(zones: &[(Vec3, Vec3)], p: Vec3) -> bool {
+    zones.iter().any(|(lo, hi)| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]))
 }
 
 /// Key of a face by its corner positions (sorted).
@@ -1238,37 +1249,92 @@ pub fn overlay_contacts(mesh: &mut Mesh) -> ContactReport {
     // then the rest is assembled again.
     let src = mesh.clone();
     let open0: std::collections::HashSet<EdgeKey> = open_edges(&src).into_iter().map(|x| x.0).collect();
+    // T52: in CONTACT_ZONES, a cluster whose result gives a new
+    // non-manifold edge between two sheets on top of each other is not used
+    // too. Example: two bodies with one curved face on top of each other (a
+    // wing root in a fuselage). The overlay makes one sheet from the faces of
+    // a cluster, but next to the cluster the two faces stay. At the border,
+    // one sheet meets two sheets. The labels of the winding union then can
+    // remove a large area of the surface, and the hole fill puts a fan of
+    // long, flat faces across the curved surface. When all clusters of such
+    // a contact are not used, the winding union gets the two faces
+    // everywhere, and it keeps one of them. Not everywhere: on other models
+    // (delta, plane7) the same clusters give fewer folded faces.
+    // MESHFIX_CONTACT_NM_GUARD=all: the test everywhere (diagnosis only).
+    let all_zones = std::env::var("MESHFIX_CONTACT_NM_GUARD").as_deref() == Ok("all");
+    let mut zones: Vec<(Vec3, Vec3)> = CONTACT_ZONES.with(|z| z.borrow().clone());
+    let nm_guard = all_zones || !zones.is_empty();
+    let nm0: HashMap<EdgeKey, usize> =
+        if nm_guard { nm_edges(&src).into_iter().map(|(e, fs)| (e, fs.len())).collect() } else { HashMap::new() };
     let mut on = vec![true; outs.len()];
     let guard = std::env::var_os("MESHFIX_CONTACT_NOGUARD").is_none();
-    for round in 0..6 {
+    // Each round can remove the clusters next to the ones removed before
+    // (a contact with many clusters), thus more rounds than for open edges.
+    let rounds = if nm_guard { CONTACT_ROUNDS } else { 6 };
+    for round in 0..rounds {
         let mut r = rep.clone();
         let (m2, owner, origin) = assemble(&src, &outs, &on, &mut r, &member);
         let mut bad = 0;
-        if guard && round < 5 {
+        if guard && round + 1 < rounds {
             // The cluster of the face at the new open edge; for a face
             // outside the clusters, the clusters that have both ends (else
             // either end).
             let empty: Vec<u32> = Vec::new();
-            for ((a, b), f) in open_edges(&m2) {
-                if open0.contains(&ekey(a, b)) {
-                    continue;
-                }
-                let mut cs: Vec<u32> = Vec::new();
-                if origin[f] < LEFT {
-                    cs.push(origin[f]);
-                } else {
+            let blame = |faces: &[usize], a: u32, b: u32, on: &mut [bool]| {
+                let mut cs: Vec<u32> = faces.iter().filter(|&&f| origin[f] < LEFT).map(|&f| origin[f]).collect();
+                if cs.is_empty() {
                     let (oa, ob) = (owner.get(&a).unwrap_or(&empty), owner.get(&b).unwrap_or(&empty));
                     cs.extend(oa.iter().filter(|c| ob.contains(c)));
                     if cs.is_empty() {
                         cs.extend(oa.iter().chain(ob.iter()));
                     }
                 }
+                let mut n = 0;
                 for c in cs {
                     if on[c as usize] {
                         on[c as usize] = false;
-                        bad += 1;
+                        n += 1;
                     }
                 }
+                n
+            };
+            for ((a, b), f) in open_edges(&m2) {
+                if open0.contains(&ekey(a, b)) {
+                    continue;
+                }
+                bad += blame(&[f], a, b, &mut on);
+            }
+            if nm_guard {
+                let was = on.clone();
+                for ((a, b), fs) in nm_edges(&m2) {
+                    let mid = scale(add(m2.vertices[a as usize], m2.vertices[b as usize]), 0.5);
+                    if !all_zones && !in_zones(&zones, mid) {
+                        continue;
+                    }
+                    if nm0.get(&(a, b)).is_some_and(|&c| c >= fs.len()) || !has_double_sheet(&m2, a, b, &fs) {
+                        continue;
+                    }
+                    bad += blame(&fs, a, b, &mut on);
+                }
+                // The zone grows with the clusters that are not used: their
+                // neighbors then show the same border.
+                for (c, o) in outs.iter().enumerate() {
+                    if was[c] && !on[c] {
+                        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                        for &f in &o.faces {
+                            for q in src.tri_pos(f as usize) {
+                                for k in 0..3 {
+                                    lo[k] = lo[k].min(q[k] - tol);
+                                    hi[k] = hi[k].max(q[k] + tol);
+                                }
+                            }
+                        }
+                        zones.push((lo, hi));
+                    }
+                }
+            }
+            if std::env::var_os("MESHFIX_TIMING").is_some() {
+                eprintln!("contacts guard round {round}: {bad} clusters not used");
             }
         }
         if bad == 0 {
@@ -1367,6 +1433,56 @@ fn open_edges(m: &Mesh) -> Vec<(EdgeKey, usize)> {
         }
     }
     cnt.into_iter().filter(|&(_, (c, _))| c == 1).map(|(e, (_, f))| (e, f)).collect()
+}
+
+/// Non-manifold edges (more than two faces) and their faces, with the
+/// vertices welded by exact position.
+fn nm_edges(m: &Mesh) -> Vec<(EdgeKey, Vec<usize>)> {
+    let w = weld_map(m);
+    let mut cnt: HashMap<EdgeKey, Vec<usize>> = HashMap::with_capacity(m.triangles.len() * 3 / 2);
+    for (f, t) in m.triangles.iter().enumerate() {
+        let t = [w[t[0] as usize], w[t[1] as usize], w[t[2] as usize]];
+        if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
+            continue;
+        }
+        for i in 0..3 {
+            cnt.entry(ekey(t[i], t[(i + 1) % 3])).or_default().push(f);
+        }
+    }
+    let mut out: Vec<(EdgeKey, Vec<usize>)> = cnt.into_iter().filter(|(_, fs)| fs.len() > 2).collect();
+    out.sort_unstable_by_key(|x| x.0);
+    out
+}
+
+/// True when two of the faces `fs` on the edge (a, b) go away from the edge
+/// in almost the same direction: two sheets that lie on each other. The
+/// ids a, b are welded ids (`nm_edges`): the positions are those of the mesh.
+fn has_double_sheet(m: &Mesh, a: u32, b: u32, fs: &[usize]) -> bool {
+    let (pa, pb) = (m.vertices[a as usize], m.vertices[b as usize]);
+    let e = sub(pb, pa);
+    let le = dot(e, e);
+    if le == 0.0 {
+        return false;
+    }
+    // For each face: the unit vector from the edge to the third corner,
+    // normal to the edge.
+    let dirs: Vec<Vec3> = fs
+        .iter()
+        .filter_map(|&f| {
+            let t = m.tri_pos(f);
+            // The corner that is not on the edge: the one farthest from it.
+            let c = t.iter().copied().max_by(|x, y| {
+                let dx = norm(cross(sub(*x, pa), e));
+                let dy = norm(cross(sub(*y, pa), e));
+                dx.total_cmp(&dy)
+            })?;
+            let r = sub(c, pa);
+            let d = sub(r, scale(e, dot(r, e) / le));
+            let l = norm(d);
+            (l > 0.0).then(|| scale(d, 1.0 / l))
+        })
+        .collect();
+    (0..dirs.len()).any(|i| (i + 1..dirs.len()).any(|j| dot(dirs[i], dirs[j]) >= CONTACT_COS))
 }
 
 /// Each vertex to the first vertex with the same position.

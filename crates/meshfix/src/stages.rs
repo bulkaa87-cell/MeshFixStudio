@@ -523,8 +523,86 @@ pub fn merge_mode_winding() -> bool {
     !matches!(std::env::var("MESHFIX_WRAP").as_deref(), Ok("union"))
 }
 
+/// Faces of `mesh` that leave the surface of `input` by more than `tol`:
+/// a test at the centroid and at 3 points near the corners of each face.
+/// Returns the box of each such face and the sum of their areas.
+pub fn off_surface_faces(mesh: &Mesh, input: &crate::aabb::TriTree, tol: f64) -> (Vec<(Vec3, Vec3)>, f64) {
+    use rayon::prelude::*;
+    let off: Vec<(Vec3, Vec3, f64)> = (0..mesh.triangles.len())
+        .into_par_iter()
+        .filter_map(|f| {
+            let p = mesh.tri_pos(f);
+            let c = scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
+            let near = |i: usize| scale(add(scale(p[i], 4.0), add(p[(i + 1) % 3], p[(i + 2) % 3])), 1.0 / 6.0);
+            let on = input.within(c, tol) && (0..3).all(|i| input.within(near(i), tol));
+            if on {
+                return None;
+            }
+            let lo = [0, 1, 2].map(|k| p[0][k].min(p[1][k]).min(p[2][k]));
+            let hi = [0, 1, 2].map(|k| p[0][k].max(p[1][k]).max(p[2][k]));
+            Some((lo, hi, tri_area(p[0], p[1], p[2])))
+        })
+        .collect();
+    let area = off.iter().map(|x| x.2).sum();
+    (off.into_iter().map(|x| (x.0, x.1)).collect(), area)
+}
+
+/// Distance from the input (part of the box diagonal) above which a face
+/// of the merge_bodies result is "off the surface".
+const OFF_SURFACE_TOL: f64 = 1e-4;
+/// The contact zones of the second pass: the boxes of the faces off the
+/// surface, made larger by this part of the box diagonal.
+const OFF_ZONE_PAD: f64 = 1e-2;
+
 /// merge_bodies by the arrangement and winding-number labels (arrange.rs).
+///
+/// T52: the result must stay on the input surface. A face off the surface
+/// comes from a hole fill: the labels removed a large area of the surface.
+/// The known cause is an overlay of contacts that changed only a part of
+/// two curved faces on top of each other (planar.rs, CONTACT_ZONES). Then
+/// a second pass runs, in which the contact overlay does not use such
+/// clusters in the zones of the faces off the surface. The second result is
+/// used when it has less area off the surface and not more open or
+/// non-manifold edges.
 pub fn merge_bodies_winding(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeReport) {
+    let mode = std::env::var("MESHFIX_CONTACT_NM_GUARD").unwrap_or_default();
+    if mode == "off" || mode == "all" || mesh.triangles.is_empty() {
+        return winding_pass(mesh);
+    }
+    let input = mesh.clone();
+    let first = winding_pass(mesh);
+    let Some((lo, hi)) = input.bbox() else { return first };
+    let diag = dist(lo, hi);
+    let tree = crate::aabb::TriTree::from_mesh(&input);
+    let (boxes, area1) = off_surface_faces(mesh, &tree, OFF_SURFACE_TOL * diag);
+    if boxes.is_empty() {
+        return first;
+    }
+    let pad = OFF_ZONE_PAD * diag;
+    let zones: Vec<(Vec3, Vec3)> =
+        boxes.iter().map(|(l, h)| ([l[0] - pad, l[1] - pad, l[2] - pad], [h[0] + pad, h[1] + pad, h[2] + pad])).collect();
+    let mut second = input;
+    crate::planar::CONTACT_ZONES.with(|z| *z.borrow_mut() = zones);
+    let rep2 = winding_pass(&mut second);
+    crate::planar::CONTACT_ZONES.with(|z| z.borrow_mut().clear());
+    let (_, area2) = off_surface_faces(&second, &tree, OFF_SURFACE_TOL * diag);
+    let use_second = area2 < area1 && second.defect_edges() <= mesh.defect_edges();
+    if std::env::var_os("MESHFIX_TIMING").is_some() {
+        eprintln!(
+            "winding off surface: {} faces, area {area1:.4e}; second pass area {area2:.4e}, used {use_second}",
+            boxes.len()
+        );
+    }
+    if use_second {
+        *mesh = second;
+        rep2
+    } else {
+        first
+    }
+}
+
+/// One pass of merge_bodies_winding.
+fn winding_pass(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeReport) {
     let t = std::time::Instant::now();
     let before_split = mesh.clone();
     // T12b (test only): the input of the union, for close_inner_folds.
