@@ -1437,7 +1437,7 @@ fn open_edges(m: &Mesh) -> Vec<(EdgeKey, usize)> {
 
 /// Non-manifold edges (more than two faces) and their faces, with the
 /// vertices welded by exact position.
-fn nm_edges(m: &Mesh) -> Vec<(EdgeKey, Vec<usize>)> {
+pub(crate) fn nm_edges(m: &Mesh) -> Vec<(EdgeKey, Vec<usize>)> {
     let w = weld_map(m);
     let mut cnt: HashMap<EdgeKey, Vec<usize>> = HashMap::with_capacity(m.triangles.len() * 3 / 2);
     for (f, t) in m.triangles.iter().enumerate() {
@@ -1457,7 +1457,7 @@ fn nm_edges(m: &Mesh) -> Vec<(EdgeKey, Vec<usize>)> {
 /// True when two of the faces `fs` on the edge (a, b) go away from the edge
 /// in almost the same direction: two sheets that lie on each other. The
 /// ids a, b are welded ids (`nm_edges`): the positions are those of the mesh.
-fn has_double_sheet(m: &Mesh, a: u32, b: u32, fs: &[usize]) -> bool {
+pub(crate) fn has_double_sheet(m: &Mesh, a: u32, b: u32, fs: &[usize]) -> bool {
     let (pa, pb) = (m.vertices[a as usize], m.vertices[b as usize]);
     let e = sub(pb, pa);
     let le = dot(e, e);

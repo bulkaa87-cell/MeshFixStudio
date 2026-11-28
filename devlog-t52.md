@@ -55,6 +55,14 @@ Pictures: work\t52_left_bug.png, t52_left_fixed.png, t52_right_*.png.
 
 ## State
 
-- done: cause, fix, bench.
-- next: regression test (synthetic), cargo test, tests/test_core.py,
-  tests/test_app.py.
+- done: cause, fix, bench, tests (cargo test 66/66, tests/test_core.py and
+  tests/test_app.py: 0 problems; STEP part skipped: no OCP in this venv).
+- Tests in crates/meshfix/src/tests.rs: double_sheet_test_of_an_edge,
+  off_surface_faces_of_a_moved_vertex, contact_zone_drops_clusters_at_a_double_sheet,
+  contact_border_repair_stays_on_the_surface. A small synthetic mesh that
+  shows the fan was not found (work/synth.py: two slabs with one curved
+  top, noise and other subdivisions: no fan); the zone test checks the
+  mechanism.
+- open: the second pass doubles the merge_bodies time on models with faces
+  off the surface (fuselage 25 -> 54 s, delta 32 -> 56 s). Not released,
+  not merged into main.

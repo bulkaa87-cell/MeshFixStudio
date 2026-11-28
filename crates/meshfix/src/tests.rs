@@ -1336,3 +1336,105 @@ fn split_keeps_a_cavity_with_its_shell() {
     assert!(s.labels[..24].iter().all(|&l| l == 0));
     assert!(s.labels[24..].iter().all(|&l| l == 1));
 }
+
+// ---- T52: two sheets on top of each other at a contact border ----------
+
+/// A body from a convex profile in the x-z plane, from y0 to y1, normals out.
+fn prism(profile: &[[f64; 2]], y0: f64, y1: f64) -> Mesh {
+    let n = profile.len() as u32;
+    let mut v: Vec<Vec3> = profile.iter().map(|p| [p[0], y0, p[1]]).collect();
+    v.extend(profile.iter().map(|p| [p[0], y1, p[1]]));
+    let mut t = Vec::new();
+    for i in 1..n - 1 {
+        t.push([0, i + 1, i]);
+        t.push([n, n + i, n + i + 1]);
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        t.push([i, j, n + j]);
+        t.push([i, n + j, n + i]);
+    }
+    let mut m = Mesh::new(v, t);
+    if volume(&m) < 0.0 {
+        for f in &mut m.triangles {
+            f.swap(1, 2);
+        }
+    }
+    m
+}
+
+/// Box A (20 x 10 x 10) and body B inside it. The top of B is on the top of
+/// A from x 2 to x 10, then it goes down at 1 degree. One sheet (the
+/// overlay of the contact) then meets two sheets at x 10.
+fn contact_border() -> Mesh {
+    let a = prism(&[[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]], 0.0, 10.0);
+    let drop = 8.0 * 1f64.to_radians().tan();
+    let b = prism(&[[2.0, 4.0], [18.0, 4.0], [18.0, 10.0 - drop], [10.0, 10.0], [2.0, 10.0]], 2.0, 8.0);
+    join(&a, &b)
+}
+
+fn double_sheet_edges(m: &Mesh) -> usize {
+    crate::planar::nm_edges(m)
+        .into_iter()
+        .filter(|((a, b), fs)| crate::planar::has_double_sheet(m, *a, *b, fs))
+        .count()
+}
+
+#[test]
+fn double_sheet_test_of_an_edge() {
+    // Three faces on the edge (0,0,0)-(1,0,0).
+    let flat = |tilt_deg: f64| {
+        let r = tilt_deg.to_radians();
+        Mesh::new(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1.0, 0.0], [0.5, r.cos(), r.sin()], [0.5, -1.0, 0.0]],
+            vec![[0, 1, 2], [1, 0, 3], [0, 1, 4]],
+        )
+    };
+    let m = flat(0.5);
+    let fs = vec![0, 1, 2];
+    assert!(crate::planar::has_double_sheet(&m, 0, 1, &fs));
+    let m = flat(30.0);
+    assert!(!crate::planar::has_double_sheet(&m, 0, 1, &fs));
+}
+
+#[test]
+fn off_surface_faces_of_a_moved_vertex() {
+    let input = cube(10.0, [0.0; 3]);
+    let tree = crate::aabb::TriTree::from_mesh(&input);
+    let (boxes, area) = off_surface_faces(&input, &tree, 1e-3);
+    assert!(boxes.is_empty() && area == 0.0);
+    let mut moved = input.clone();
+    moved.vertices[6] = add(moved.vertices[6], [0.5, 0.5, 0.5]);
+    let (boxes, area) = off_surface_faces(&moved, &tree, 1e-3);
+    assert!(!boxes.is_empty() && area > 0.0);
+}
+
+#[test]
+fn contact_zone_drops_clusters_at_a_double_sheet() {
+    // Without zones the overlay of the contact gives the border.
+    let mut m = contact_border();
+    let n0 = double_sheet_edges(&m);
+    let r = crate::planar::overlay_contacts(&mut m);
+    assert!(r.changed > 0, "{r:?}");
+    assert!(double_sheet_edges(&m) > n0, "{r:?}");
+    // In a zone the clusters at the border are not used.
+    let mut m = contact_border();
+    let (lo, hi) = m.bbox().unwrap();
+    crate::planar::CONTACT_ZONES.with(|z| *z.borrow_mut() = vec![(lo, hi)]);
+    let r = crate::planar::overlay_contacts(&mut m);
+    crate::planar::CONTACT_ZONES.with(|z| z.borrow_mut().clear());
+    assert!(r.undone > 0, "{r:?}");
+    assert_eq!(double_sheet_edges(&m), n0, "{r:?}");
+}
+
+#[test]
+fn contact_border_repair_stays_on_the_surface() {
+    let input = contact_border();
+    let mut m = input.clone();
+    let r = fix(&mut m);
+    assert!(is_clean(&m), "{r:?}");
+    let tree = crate::aabb::TriTree::from_mesh(&input);
+    let (boxes, _) = off_surface_faces(&m, &tree, 1e-3);
+    assert!(boxes.is_empty(), "{} faces off the input", boxes.len());
+    assert!((volume(&m) - 2000.0).abs() < 1e-6, "{}", volume(&m));
+}
