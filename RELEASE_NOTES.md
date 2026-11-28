@@ -3,6 +3,16 @@ VTK): open a mesh, see its problems in 3D, repair it, and export it.
 
 The program does not need Python.
 
+## What is new in 0.4.8
+
+- The meshfix repair no longer makes a fan of long, flat triangles where
+  two bodies touch on the same curved surface (for example a wing root
+  that lies on the fuselage). Such a place could become a double sheet,
+  the union then cut a hole into the skin, and the hole fill was flat.
+  Now the repair finds faces that left the input surface and does the
+  union again without the double sheet there. On such models the repair
+  takes longer (about two times).
+
 ## What is new in 0.4.7
 
 - Select bodies in the 3D view: a click on a body selects it in the
