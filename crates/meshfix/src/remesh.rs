@@ -38,9 +38,10 @@ const ROUNDS: usize = 5;
 const ANGLE_ROUNDS: usize = 3;
 /// Largest projection distance (times the tolerance).
 const PROJECT_TOLS: f64 = 20.0;
-/// New faces may be this part farther from the input than the faces they
-/// replace, when these are already off the input (other sample points).
-const DEV_SLACK: f64 = 0.05;
+/// New faces may not be farther from the input than the faces they replace,
+/// when these are already off the input (a slack would add up over many
+/// changes).
+const DEV_SLACK: f64 = 1e-9;
 /// Target of the angle cleanup (smallest and largest angle, degrees).
 const SMALL_DEG: f64 = 25.0;
 const LARGE_DEG: f64 = 120.0;

@@ -674,7 +674,13 @@ fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree,
                 let n = unit_normal(&before.tri_pos(f));
                 let c = cen[f];
                 let r = REMESH_SHEET_TOLS * tol;
-                fold_tree.within(c, r)
+                // A face off the input (a fill) stays too: the remesh puts
+                // its vertices on the input, and a sample test of its new
+                // faces can miss a larger distance.
+                let p = before.tri_pos(f);
+                let mid = |i: usize| scale(add(p[i], p[(i + 1) % 3]), 0.5);
+                let off = !(tree.within(c, tol) && (0..3).all(|i| tree.within(mid(i), tol)));
+                off || fold_tree.within(c, r)
                     || tree.any_within(c, r, |t| {
                         let m = unit_normal(t);
                         dot(m, n) < -0.9 || (dot(m, n) > 0.9 && dot(sub(c, t[0]), m).abs() > 0.5 * tol)
