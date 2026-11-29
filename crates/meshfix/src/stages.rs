@@ -607,8 +607,8 @@ pub fn merge_bodies_winding(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeR
 }
 
 /// Largest distance of a remeshed face from the input (part of the box
-/// diagonal): about 0.02 mm on a model of 600 mm.
-const REMESH_TOL: f64 = 2.5e-5;
+/// diagonal): about 0.01 mm on a model of 700 mm.
+const REMESH_TOL: f64 = 1.5e-5;
 /// Vertex rings around the changed faces that the local remesh may change.
 const REMESH_RINGS: usize = 2;
 /// Tries of the local remesh: after each try with crossing faces, the
@@ -617,6 +617,9 @@ const REMESH_TRIES: usize = 3;
 /// Size of the zone around a crossing face that stays (part of the box
 /// diagonal).
 const REMESH_CROSS_PAD: f64 = 2e-3;
+/// A second sheet of the input nearer than this many REMESH_TOL keeps the
+/// faces as they are.
+const REMESH_SHEET_TOLS: f64 = 10.0;
 
 /// Local isotropic remesh of the faces that the union and the fills made
 /// (remesh.rs, T53). The result is used only with the same bodies, the same
@@ -636,13 +639,53 @@ fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree,
     let (v0, d0, s0) = (crate::signed_volume(&before), before.defect_edges(), shells_of(&before));
     // Faces of the input mesh near new crossing faces do not change in the
     // next try (REMESH_TRIES at most).
-    let mut forbid = vec![false; before.triangles.len()];
     let cen: Vec<Vec3> = (0..before.triangles.len())
         .map(|f| {
             let [a, b, c] = before.tri_pos(f);
             scale(add(add(a, b), c), 1.0 / 3.0)
         })
         .collect();
+    // Faces near a second sheet of the input (a thin wall, two faces on top
+    // of each other) do not change: there a small move can make faces
+    // cross. A second sheet: an input face within REMESH_SHEET_TOLS x tol,
+    // almost parallel, but not in the plane of the face.
+    // Faces that fold onto a neighbor (normals opposite) in the mesh itself
+    // are such a second sheet too.
+    let tol = REMESH_TOL * diag;
+    let folded: Vec<[Vec3; 3]> = {
+        let ef = before.edge_faces();
+        let mut fold = vec![false; before.triangles.len()];
+        for fs in ef.values() {
+            for i in 0..fs.len() {
+                for j in i + 1..fs.len() {
+                    let (a, b) = (fs[i] as usize, fs[j] as usize);
+                    if dot(unit_normal(&before.tri_pos(a)), unit_normal(&before.tri_pos(b))) < -0.9 {
+                        fold[a] = true;
+                        fold[b] = true;
+                    }
+                }
+            }
+        }
+        (0..before.triangles.len()).filter(|&f| fold[f]).map(|f| before.tri_pos(f)).collect()
+    };
+    let fold_tree = crate::aabb::TriTree::new(folded);
+    let forbid_v: Vec<bool> = {
+        use rayon::prelude::*;
+        (0..before.triangles.len())
+            .into_par_iter()
+            .map(|f| {
+                let n = unit_normal(&before.tri_pos(f));
+                let c = cen[f];
+                let r = REMESH_SHEET_TOLS * tol;
+                fold_tree.within(c, r)
+                    || tree.any_within(c, r, |t| {
+                        let m = unit_normal(t);
+                        dot(m, n) < -0.9 || (dot(m, n) > 0.9 && dot(sub(c, t[0]), m).abs() > 0.5 * tol)
+                    })
+            })
+            .collect()
+    };
+    let mut forbid = forbid_v;
     let pad = REMESH_CROSS_PAD * diag;
     for k in 0..REMESH_TRIES {
         let mut m = before.clone();
@@ -666,6 +709,22 @@ fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree,
                 m.triangles.len(),
                 t0.elapsed().as_secs_f64()
             );
+        }
+        if std::env::var_os("MESHFIX_TIMING").is_some() {
+            for &(f, g) in cross.iter().take(8) {
+                let c = |m: &Mesh, f: u32| {
+                    let [a, b, c] = m.tri_pos(f as usize);
+                    scale(add(add(a, b), c), 1.0 / 3.0)
+                };
+                let (pf, pg) = (m.tri_pos(f as usize), m.tri_pos(g as usize));
+                eprintln!(
+                    "  crossing at {:?}: normals dot {:.3}, areas {:.2e} {:.2e}",
+                    c(&m, f),
+                    dot(unit_normal(&pf), unit_normal(&pg)),
+                    tri_area(pf[0], pf[1], pf[2]),
+                    tri_area(pg[0], pg[1], pg[2])
+                );
+            }
         }
         if ok {
             *mesh = m;

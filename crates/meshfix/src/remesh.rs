@@ -31,7 +31,7 @@ const FEATURE_DEG: f64 = 35.0;
 /// A flip needs a dihedral angle below this.
 const FLIP_DEG: f64 = 10.0;
 /// A vertex on a feature line goes only when the line is this straight.
-const LINE_DEG: f64 = 3.0;
+const LINE_DEG: f64 = 15.0;
 /// Rounds of split, collapse, flip, move.
 const ROUNDS: usize = 5;
 /// Rounds of the angle cleanup.
