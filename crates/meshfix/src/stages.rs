@@ -853,6 +853,11 @@ pub fn winding_post(mesh: &mut Mesh) {
         // A closed shell inside another one (a pocket between bodies that
         // the overlay of contacts closed) goes.
         remove_nested_with(mesh, true);
+        // A thin closed shell that lies on the surface of a large shell
+        // goes too (T53).
+        if let Some((lo, hi)) = mesh.bbox() {
+            remove_shells_on_surface(mesh, OFF_SURFACE_TOL * dist(lo, hi));
+        }
     }
     crate::union::dbg_time("winding post done", t0);
 }
@@ -993,6 +998,74 @@ fn orient_shells(mesh: &mut Mesh) {
             }
         }
     }
+}
+
+/// Shells with up to this many faces are tested by remove_shells_on_surface.
+const ON_SURFACE_MAX_FACES: usize = 256;
+
+/// Remove each small, thin closed shell whose faces all lie on the faces of
+/// the large shells (within `tol`). Example (T53): two bodies with one curved
+/// face on top of each other. Where the two faces cross, the union can keep
+/// a thin lens between them as a part of its own. It adds no volume, but in
+/// a view it shows as a patch on the skin, because it is on the skin.
+/// Returns the number of shells removed.
+pub fn remove_shells_on_surface(mesh: &mut Mesh, tol: f64) -> usize {
+    use rayon::prelude::*;
+    let ef = mesh.edge_faces();
+    let shells = components(mesh, &ef);
+    let small: Vec<bool> = shells.iter().map(|s| s.len() <= ON_SURFACE_MAX_FACES).collect();
+    if !small.iter().any(|&x| x) || small.iter().all(|&x| x) {
+        return 0;
+    }
+    let big_faces: Vec<[Vec3; 3]> = shells
+        .iter()
+        .zip(&small)
+        .filter(|(_, &s)| !s)
+        .flat_map(|(s, _)| s.iter().map(|&f| mesh.tri_pos(f as usize)))
+        .collect();
+    let tree = crate::aabb::TriTree::new(big_faces);
+    let drop: Vec<bool> = shells
+        .par_iter()
+        .zip(&small)
+        .map(|(s, &is_small)| {
+            if !is_small || !shell_closed(mesh, &ef, s) {
+                return false;
+            }
+            let area: f64 = s
+                .iter()
+                .map(|&f| {
+                    let [a, b, c] = mesh.tri_pos(f as usize);
+                    tri_area(a, b, c)
+                })
+                .sum();
+            // Thin: the mean thickness (2 x volume / area) is below tol.
+            if area <= 0.0 || 2.0 * shell_volume(mesh, s).abs() > tol * area {
+                return false;
+            }
+            s.iter().all(|&f| {
+                let p = mesh.tri_pos(f as usize);
+                let c = scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
+                let near = |i: usize| scale(add(scale(p[i], 4.0), add(p[(i + 1) % 3], p[(i + 2) % 3])), 1.0 / 6.0);
+                tree.within(c, tol) && (0..3).all(|i| tree.within(near(i), tol) && tree.within(p[i], tol))
+            })
+        })
+        .collect();
+    let n = drop.iter().filter(|&&d| d).count();
+    if n > 0 {
+        let mut keep = vec![true; mesh.triangles.len()];
+        for (s, &d) in shells.iter().zip(&drop) {
+            if d {
+                for &f in s {
+                    keep[f as usize] = false;
+                }
+            }
+        }
+        mesh.retain_faces(&keep);
+    }
+    if std::env::var_os("MESHFIX_TIMING").is_some() {
+        eprintln!("winding shells on the surface removed {n}");
+    }
+    n
 }
 
 /// Remove each closed shell that is fully inside another closed shell.
