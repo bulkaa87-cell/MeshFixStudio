@@ -614,7 +614,7 @@ const REMESH_RINGS: usize = 2;
 /// Size of the cells that cut the region into components (part of the box
 /// diagonal). The components are remeshed in parallel, and a component
 /// with crossing faces is put back as it was.
-const REMESH_CELL: f64 = 0.02;
+const REMESH_CELL: f64 = 0.1;
 /// A second sheet of the input nearer than this many REMESH_TOL keeps the
 /// faces as they are.
 const REMESH_SHEET_TOLS: f64 = 10.0;
@@ -631,7 +631,6 @@ fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree,
     let keys: HashSet<[u64; 9]> = (0..input.triangles.len()).map(|f| crate::planar::face_key(input, f)).collect();
     let changed: Vec<bool> =
         (0..mesh.triangles.len()).map(|f| !keys.contains(&crate::planar::face_key(mesh, f))).collect();
-    drop(keys);
     let before = mesh.clone();
     let shells_of = |m: &Mesh| components(m, &m.edge_faces()).len();
     let (v0, d0, s0) = (crate::signed_volume(&before), before.defect_edges(), shells_of(&before));
@@ -685,7 +684,7 @@ fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree,
     };
     let forbid = forbid_v;
     let mut m = before.clone();
-    let rep = crate::remesh::local_remesh(&mut m, tree, &changed, &forbid, REMESH_RINGS, tol, REMESH_CELL * diag);
+    let rep = crate::remesh::local_remesh(&mut m, tree, &changed, &forbid, REMESH_RINGS, tol, REMESH_CELL * diag, 0.0);
     let (v1, d1, s1) = (crate::signed_volume(&m), m.defect_edges(), shells_of(&m));
     let shape_ok = d1 <= d0 && s1 == s0 && (v1 - v0).abs() <= LID_VOLUME * v0.abs();
     let cross = if shape_ok { new_crossings(&before, &m) } else { 0 };

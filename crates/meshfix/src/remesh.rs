@@ -284,7 +284,10 @@ impl<'a> Work<'a> {
     }
 
     fn split(&mut self, a: u32, b: u32) -> bool {
-        if self.locked.contains(&ekey(a, b)) {
+        // A feature edge can be split at its midpoint: the new vertex is on
+        // the feature line. Other locked edges stay.
+        let on_line = self.feature.contains(&ekey(a, b));
+        if self.locked.contains(&ekey(a, b)) && !on_line {
             return false;
         }
         let Some((f1, t1, f2, t2)) = self.pair(a, b) else { return false };
@@ -295,7 +298,8 @@ impl<'a> Work<'a> {
         let (pc, pd) = (self.v[c as usize], self.v[d as usize]);
         let mut at = None;
         let old = [self.pos(t1), self.pos(t2)];
-        for m in [self.project(m0, scale(add(n1, n2), 0.5), self.lt(a, b)), m0] {
+        let cands = if on_line { vec![m0] } else { vec![self.project(m0, scale(add(n1, n2), 0.5), self.lt(a, b)), m0] };
+        for m in cands {
             let new = [([pa, m, pc], n1), ([m, pb, pc], n1), ([pb, m, pd], n2), ([m, pa, pd], n2)];
             if self.fits(&new, &old) {
                 at = Some(m);
@@ -305,8 +309,18 @@ impl<'a> Work<'a> {
         let Some(m) = at else { return false };
         let mi = self.v.len() as u32;
         self.v.push(m);
-        self.free.push(true);
-        self.line.push(false);
+        self.free.push(!on_line);
+        self.line.push(on_line);
+        if on_line {
+            for k in [ekey(a, b)] {
+                self.feature.remove(&k);
+                self.locked.remove(&k);
+            }
+            for k in [ekey(a, mi), ekey(mi, b)] {
+                self.feature.insert(k);
+                self.locked.insert(k);
+            }
+        }
         self.target.push(self.lt(a, b));
         let (g1, g2) = (self.t.len() as u32, self.t.len() as u32 + 1);
         self.t[f1 as usize] = [a, mi, c];
@@ -616,8 +630,13 @@ impl<'a> Work<'a> {
                         continue;
                     }
                 }
+                // Flip an edge (longest first) when the smallest angle gets
+                // larger; else split the longest edge of a large angle.
+                if es.iter().rev().any(|&(_, a, b)| self.flip(a, b, 1)) {
+                    continue;
+                }
                 let (_, a, b) = es[2];
-                if !self.flip(a, b, 1) && hi > LARGE_DEG {
+                if hi > LARGE_DEG {
                     self.split(a, b);
                 }
             }
@@ -653,6 +672,7 @@ pub fn local_remesh(
     rings: usize,
     tol: f64,
     cell: f64,
+    offset: f64,
 ) -> RemeshReport {
     use rayon::prelude::*;
     let nv = mesh.vertices.len();
@@ -691,7 +711,7 @@ pub fn local_remesh(
     let cell_of = |f: usize| {
         let [a, b, c] = mesh.tri_pos(f);
         let m = scale(add(add(a, b), c), 1.0 / 3.0);
-        [0, 1, 2].map(|k| ((m[k] - lo[k]) / cell).floor() as i64)
+        [0, 1, 2].map(|k| ((m[k] - lo[k] + offset) / cell).floor() as i64)
     };
     let cells: Vec<[i64; 3]> = (0..nf).map(|f| if in_reg[f] { cell_of(f) } else { [0; 3] }).collect();
     let ef = mesh.edge_faces();
