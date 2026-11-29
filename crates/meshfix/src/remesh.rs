@@ -36,6 +36,11 @@ const LINE_DEG: f64 = 3.0;
 const ROUNDS: usize = 5;
 /// Rounds of the angle cleanup.
 const ANGLE_ROUNDS: usize = 3;
+/// Largest projection distance (times the tolerance).
+const PROJECT_TOLS: f64 = 20.0;
+/// New faces may be this part farther from the input than the faces they
+/// replace, when these are already off the input (other sample points).
+const DEV_SLACK: f64 = 0.05;
 /// Target of the angle cleanup (smallest and largest angle, degrees).
 const SMALL_DEG: f64 = 25.0;
 const LARGE_DEG: f64 = 120.0;
@@ -126,28 +131,102 @@ impl<'a> Work<'a> {
         self.ring(a).len() as i64
     }
 
-    /// Largest distance of a face from the input (7 sample points).
+    /// Largest distance of a face from the input (the same 4 sample points
+    /// as `on`).
     fn dev(&self, p: &[Vec3; 3]) -> f64 {
         let c = scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
-        let near = |i: usize| scale(add(scale(p[i], 4.0), add(p[(i + 1) % 3], p[(i + 2) % 3])), 1.0 / 6.0);
         let mid = |i: usize| scale(add(p[i], p[(i + 1) % 3]), 0.5);
         let mut d = self.input.closest(c).1;
         for i in 0..3 {
-            d = d.max(self.input.closest(near(i)).1).max(self.input.closest(mid(i)).1);
+            d = d.max(self.input.closest(mid(i)).1);
         }
         d.sqrt()
     }
 
-    /// Largest distance from the input that new faces may have when they
-    /// replace faces with the distance `old`: not worse than before.
-    fn limit(&self, old: f64) -> f64 {
-        self.tol.max(old) * (1.0 + 1e-9)
+    /// Put a free vertex that is off the input back on it, when its faces
+    /// stay good and their smallest angle stays above half of the old one.
+    fn snap(&mut self, x: u32) -> bool {
+        if !self.free[x as usize] {
+            return false;
+        }
+        let p0 = self.v[x as usize];
+        if self.input.within(p0, 0.1 * self.tol) {
+            return false;
+        }
+        let faces: Vec<u32> = self.vf[x as usize].iter().copied().filter(|&f| self.alive[f as usize]).collect();
+        if faces.is_empty() || faces.iter().any(|&f| !self.in_reg[f as usize]) {
+            return false;
+        }
+        let mut n = [0.0; 3];
+        for &f in &faces {
+            let p = self.pos(self.t[f as usize]);
+            n = add(n, cross(sub(p[1], p[0]), sub(p[2], p[0])));
+        }
+        let ln = norm(n);
+        if ln == 0.0 {
+            return false;
+        }
+        let to = self.project(p0, scale(n, 1.0 / ln), self.target[x as usize]);
+        if to == p0 {
+            return false;
+        }
+        let old_min = faces.iter().map(|&f| angles(&self.pos(self.t[f as usize])).0).fold(180.0, f64::min);
+        let mut new_min = 180.0f64;
+        let mut new_faces = Vec::with_capacity(faces.len());
+        let mut old_faces = Vec::with_capacity(faces.len());
+        for &f in &faces {
+            let t = self.t[f as usize];
+            let old = self.pos(t);
+            let mut p = old;
+            for i in 0..3 {
+                if t[i] == x {
+                    p[i] = to;
+                }
+            }
+            new_min = new_min.min(angles(&p).0);
+            new_faces.push((p, tri_normal(&old)));
+            old_faces.push(old);
+        }
+        if new_min < 0.5 * old_min || !self.fits(&new_faces, &old_faces) {
+            return false;
+        }
+        self.v[x as usize] = to;
+        self.rep.moves += 1;
+        true
     }
 
-    /// A new face is good: it has an area, it is not turned against the old
-    /// normal `n`, and its distance from the input is below `lim`.
-    fn good(&self, p: &[Vec3; 3], n: Vec3, lim: f64) -> bool {
-        tri_area(p[0], p[1], p[2]) > 0.0 && dot(tri_normal(p), n) > 0.5 && self.dev(p) <= lim
+    /// The point on the input nearest to p, on a face with about the normal
+    /// `n` (not the other side of a thin wall). p when there is none.
+    fn project(&self, p: Vec3, n: Vec3, l: f64) -> Vec3 {
+        let r = (PROJECT_TOLS * self.tol).max(0.5 * l);
+        self.input.closest_where(p, r * r, |t| dot(tri_normal(t), n) > 0.9).unwrap_or(p)
+    }
+
+    /// The centroid and the 3 edge midpoints of the face are within `r` of
+    /// the input.
+    fn on(&self, p: &[Vec3; 3], r: f64) -> bool {
+        let c = scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
+        let mid = |i: usize| scale(add(p[i], p[(i + 1) % 3]), 0.5);
+        self.input.within(c, r) && (0..3).all(|i| self.input.within(mid(i), r))
+    }
+
+    /// New faces (each with the normal of the face it comes from) can
+    /// replace the `old` faces: each has an area, is not turned, and is
+    /// within the tolerance of the input, or not farther than the old faces.
+    fn fits(&self, new: &[([Vec3; 3], Vec3)], old: &[[Vec3; 3]]) -> bool {
+        for (p, n) in new {
+            if tri_area(p[0], p[1], p[2]) <= 0.0 || dot(tri_normal(p), *n) <= 0.5 {
+                return false;
+            }
+        }
+        if new.iter().all(|(p, _)| self.on(p, self.tol)) {
+            return true;
+        }
+        let o = old.iter().map(|p| self.dev(p)).fold(0.0, f64::max);
+        if o <= self.tol {
+            return false;
+        }
+        new.iter().all(|(p, _)| self.on(p, o * (1.0 + DEV_SLACK)))
     }
 
     fn len(&self, a: u32, b: u32) -> f64 {
@@ -209,13 +288,10 @@ impl<'a> Work<'a> {
         let (n1, n2) = (tri_normal(&self.pos(t1)), tri_normal(&self.pos(t2)));
         let (pc, pd) = (self.v[c as usize], self.v[d as usize]);
         let mut at = None;
-        for m in [self.input.closest(m0).0, m0] {
-            let lim = self.limit(self.dev(&self.pos(t1)).max(self.dev(&self.pos(t2))));
-            let ok = self.good(&[pa, m, pc], n1, lim)
-                && self.good(&[m, pb, pc], n1, lim)
-                && self.good(&[pb, m, pd], n2, lim)
-                && self.good(&[m, pa, pd], n2, lim);
-            if ok {
+        let old = [self.pos(t1), self.pos(t2)];
+        for m in [self.project(m0, scale(add(n1, n2), 0.5), self.lt(a, b)), m0] {
+            let new = [([pa, m, pc], n1), ([m, pb, pc], n1), ([pb, m, pd], n2), ([m, pa, pd], n2)];
+            if self.fits(&new, &old) {
                 at = Some(m);
                 break;
             }
@@ -295,22 +371,21 @@ impl<'a> Work<'a> {
         let lmax = 4.0 / 3.0 * self.lt(a, b);
         let faces: Vec<u32> =
             self.vf[b as usize].iter().copied().filter(|&f| self.alive[f as usize] && f != f1 && f != f2).collect();
-        let lim = self.limit(
-            self.vf[b as usize].iter().filter(|&&f| self.alive[f as usize]).map(|&f| self.dev(&self.pos(self.t[f as usize]))).fold(0.0, f64::max),
-        );
+        let mut new_faces = Vec::with_capacity(faces.len());
         for &f in &faces {
             let old = self.t[f as usize];
-            let p_old = self.pos(old);
             let new = old.map(|x| if x == b { a } else { x });
-            let p_new = self.pos(new);
-            if !self.good(&p_new, tri_normal(&p_old), lim) {
-                return false;
-            }
             for &x in &new {
                 if x != a && dist(pa, self.v[x as usize]) > lmax {
                     return false;
                 }
             }
+            new_faces.push((self.pos(new), tri_normal(&self.pos(old))));
+        }
+        let old: Vec<[Vec3; 3]> =
+            self.vf[b as usize].iter().filter(|&&f| self.alive[f as usize]).map(|&f| self.pos(self.t[f as usize])).collect();
+        if !self.fits(&new_faces, &old) {
+            return false;
         }
         // Apply.
         self.alive[f1 as usize] = false;
@@ -386,8 +461,7 @@ impl<'a> Work<'a> {
                 new > old + 1.0 && self.valence(a) > 3 && self.valence(b) > 3
             }
         };
-        let lim = self.limit(self.dev(&p1).max(self.dev(&p2)));
-        if !gain || !self.good(&q1, avg, lim) || !self.good(&q2, avg, lim) {
+        if !gain || !self.fits(&[(q1, avg), (q2, avg)], &[p1, p2]) {
             return false;
         }
         self.t[f1 as usize] = [a, d, c];
@@ -429,12 +503,13 @@ impl<'a> Work<'a> {
         let p0 = self.v[x as usize];
         let d = sub(c, p0);
         let moved = add(p0, sub(d, scale(n, dot(d, n))));
-        let to = self.input.closest(moved).0;
+        let to = self.project(moved, n, self.target[x as usize]);
         // The faces must stay good, and their smallest angle must not get
         // smaller.
         let old_min = faces.iter().map(|&f| angles(&self.pos(self.t[f as usize])).0).fold(180.0, f64::min);
-        let lim = self.limit(faces.iter().map(|&f| self.dev(&self.pos(self.t[f as usize]))).fold(0.0, f64::max));
         let mut new_min = 180.0f64;
+        let mut new_faces = Vec::with_capacity(faces.len());
+        let mut old_faces = Vec::with_capacity(faces.len());
         for &f in &faces {
             let t = self.t[f as usize];
             let old = self.pos(t);
@@ -444,12 +519,11 @@ impl<'a> Work<'a> {
                     p[i] = to;
                 }
             }
-            if !self.good(&p, tri_normal(&old), lim) {
-                return false;
-            }
             new_min = new_min.min(angles(&p).0);
+            new_faces.push((p, tri_normal(&old)));
+            old_faces.push(old);
         }
-        if new_min < old_min {
+        if new_min < old_min || !self.fits(&new_faces, &old_faces) {
             return false;
         }
         self.v[x as usize] = to;
@@ -489,6 +563,9 @@ impl<'a> Work<'a> {
 
     fn run(&mut self) {
         for _ in 0..ROUNDS {
+            for x in self.region_vertices() {
+                self.snap(x);
+            }
             for (a, b) in self.region_edges() {
                 if self.len(a, b) > 4.0 / 3.0 * self.lt(a, b) {
                     self.split(a, b);
@@ -545,7 +622,7 @@ impl<'a> Work<'a> {
 /// Remesh the region: the faces with `changed` set and `rings` vertex rings
 /// around them. Returns the new mesh in place and a report. `tol`: largest
 /// distance of a face from the input. The caller checks the result.
-pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], rings: usize, tol: f64) -> RemeshReport {
+pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], forbid: &[bool], rings: usize, tol: f64) -> RemeshReport {
     let nv = mesh.vertices.len();
     let nf = mesh.triangles.len();
     let mut vf: Vec<Vec<u32>> = vec![Vec::new(); nv];
@@ -699,7 +776,13 @@ pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], rings: u
             let n = nbrs(x);
             target[x] = (old[x] + n.iter().map(|&y| old[y]).sum::<f64>()) / (1 + n.len()) as f64;
         }
-    }    let region_faces = in_reg.iter().filter(|&&r| r).count();
+    }
+    for (f, r) in in_reg.iter_mut().enumerate() {
+        if forbid.get(f).copied().unwrap_or(false) {
+            *r = false;
+        }
+    }
+    let region_faces = in_reg.iter().filter(|&&r| r).count();
     let mut w = Work {
         v: mesh.vertices.clone(),
         t: mesh.triangles.clone(),

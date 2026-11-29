@@ -611,6 +611,12 @@ pub fn merge_bodies_winding(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeR
 const REMESH_TOL: f64 = 2.5e-5;
 /// Vertex rings around the changed faces that the local remesh may change.
 const REMESH_RINGS: usize = 2;
+/// Tries of the local remesh: after each try with crossing faces, the
+/// faces near them stay as they are in the next try.
+const REMESH_TRIES: usize = 3;
+/// Size of the zone around a crossing face that stays (part of the box
+/// diagonal).
+const REMESH_CROSS_PAD: f64 = 2e-3;
 
 /// Local isotropic remesh of the faces that the union and the fills made
 /// (remesh.rs, T53). The result is used only with the same bodies, the same
@@ -626,18 +632,64 @@ fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree,
         (0..mesh.triangles.len()).map(|f| !keys.contains(&crate::planar::face_key(mesh, f))).collect();
     drop(keys);
     let before = mesh.clone();
-    let rep = crate::remesh::local_remesh(mesh, tree, &changed, REMESH_RINGS, REMESH_TOL * diag);
     let shells_of = |m: &Mesh| components(m, &m.edge_faces()).len();
-    let (v0, v1) = (crate::signed_volume(&before), crate::signed_volume(mesh));
-    let ok = mesh.defect_edges() <= before.defect_edges()
-        && shells_of(mesh) == shells_of(&before)
-        && (v1 - v0).abs() <= LID_VOLUME * v0.abs()
-        && new_crossings(&before, mesh) == 0;
-    if std::env::var_os("MESHFIX_TIMING").is_some() {
-        eprintln!("winding local remesh {rep:?}: used {ok}, {:.1} s", t0.elapsed().as_secs_f64());
-    }
-    if !ok {
-        *mesh = before;
+    let (v0, d0, s0) = (crate::signed_volume(&before), before.defect_edges(), shells_of(&before));
+    // Faces of the input mesh near new crossing faces do not change in the
+    // next try (REMESH_TRIES at most).
+    let mut forbid = vec![false; before.triangles.len()];
+    let cen: Vec<Vec3> = (0..before.triangles.len())
+        .map(|f| {
+            let [a, b, c] = before.tri_pos(f);
+            scale(add(add(a, b), c), 1.0 / 3.0)
+        })
+        .collect();
+    let pad = REMESH_CROSS_PAD * diag;
+    for k in 0..REMESH_TRIES {
+        let mut m = before.clone();
+        let rep = crate::remesh::local_remesh(&mut m, tree, &changed, &forbid, REMESH_RINGS, REMESH_TOL * diag);
+        let (v1, d1, s1) = (crate::signed_volume(&m), m.defect_edges(), shells_of(&m));
+        let shape_ok = d1 <= d0 && s1 == s0 && (v1 - v0).abs() <= LID_VOLUME * v0.abs();
+        let cross: Vec<(u32, u32)> = if shape_ok {
+            let key = |m: &Mesh, f: usize| crate::planar::face_key(m, f);
+            let old: HashSet<[u64; 9]> = (0..before.triangles.len()).map(|f| key(&before, f)).collect();
+            let active: Vec<bool> = (0..m.triangles.len()).map(|f| !old.contains(&key(&m, f))).collect();
+            crate::alphawrap::crossing_pairs_opt(&m, Some(&active), false)
+        } else {
+            Vec::new()
+        };
+        let ok = shape_ok && cross.is_empty();
+        if std::env::var_os("MESHFIX_TIMING").is_some() {
+            eprintln!(
+                "winding local remesh try {k}: {rep:?}: defects {d0}->{d1}, shells {s0}->{s1}, volume {v0:.6e}->{v1:.6e}, crossing pairs {}, faces {}->{}, used {ok}, {:.1} s",
+                cross.len(),
+                before.triangles.len(),
+                m.triangles.len(),
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        if ok {
+            *mesh = m;
+            return;
+        }
+        if !shape_ok {
+            return;
+        }
+        // Boxes of the crossing faces.
+        let boxes: Vec<(Vec3, Vec3)> = cross
+            .iter()
+            .flat_map(|&(f, g)| [f, g])
+            .map(|f| {
+                let p = m.tri_pos(f as usize);
+                let lo = [0, 1, 2].map(|k| p[0][k].min(p[1][k]).min(p[2][k]) - pad);
+                let hi = [0, 1, 2].map(|k| p[0][k].max(p[1][k]).max(p[2][k]) + pad);
+                (lo, hi)
+            })
+            .collect();
+        for (f, c) in cen.iter().enumerate() {
+            if boxes.iter().any(|(lo, hi)| (0..3).all(|k| c[k] >= lo[k] && c[k] <= hi[k])) {
+                forbid[f] = true;
+            }
+        }
     }
 }
 

@@ -347,6 +347,38 @@ impl TriTree {
         false
     }
 
+    /// Closest point on the triangles for which `test` is true, nearer than
+    /// sqrt(`limit2`); None when there is no such point.
+    pub fn closest_where(&self, p: Vec3, limit2: f64, test: impl Fn(&[Vec3; 3]) -> bool) -> Option<Vec3> {
+        let mut best: Option<Vec3> = None;
+        let mut best2 = limit2;
+        if self.tris.is_empty() {
+            return None;
+        }
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let nd = &self.nodes[ni as usize];
+            if box_dist2(p, nd.lo, nd.hi) >= best2 {
+                continue;
+            }
+            if nd.count > 0 {
+                for t in &self.tris[nd.first as usize..(nd.first + nd.count) as usize] {
+                    let q = closest_on_tri(p, t[0], t[1], t[2]);
+                    let d2 = dist2(p, q);
+                    if d2 < best2 && test(t) {
+                        best2 = d2;
+                        best = Some(q);
+                    }
+                }
+            } else {
+                stack.push(nd.first);
+                stack.push(nd.first + 1);
+            }
+        }
+        best
+    }
+
     /// Is there a triangle of the input at distance <= r from p for which
     /// `test` is true?
     pub fn any_within(&self, p: Vec3, r: f64, test: impl Fn(&[Vec3; 3]) -> bool) -> bool {
