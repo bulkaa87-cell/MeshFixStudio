@@ -69,6 +69,9 @@ struct Work<'a> {
     in_reg: Vec<bool>,
     feature: HashSet<EdgeKey>,
     locked: HashSet<EdgeKey>,
+    /// Edges between vertices of this part that faces outside it use: a
+    /// flip or a collapse must not make them again.
+    ext: HashSet<EdgeKey>,
     target: Vec<f64>,
     input: &'a TriTree,
     tol: f64,
@@ -349,6 +352,9 @@ impl<'a> Work<'a> {
         if common.len() != 2 || !common.contains(&c) || !common.contains(&d) {
             return false;
         }
+        if rb.iter().any(|&x| x != a && self.ext.contains(&ekey(a, x))) {
+            return false;
+        }
         if self.valence(c) <= 3 || self.valence(d) <= 3 {
             return false;
         }
@@ -429,7 +435,7 @@ impl<'a> Work<'a> {
         }
         let Some((f1, t1, f2, t2)) = self.pair(a, b) else { return false };
         let (c, d) = (t1[2], t2[2]);
-        if c == d || self.ring(c).contains(&d) {
+        if c == d || self.ext.contains(&ekey(c, d)) || self.ring(c).contains(&d) {
             return false;
         }
         let (p1, p2) = (self.pos(t1), self.pos(t2));
@@ -817,6 +823,26 @@ pub fn local_remesh(
                     }
                 }
             }
+            // Edges of faces outside this part between two of its vertices.
+            let own: HashSet<u32> = faces.iter().copied().collect();
+            let mut ext: HashSet<EdgeKey> = HashSet::new();
+            for (&g, &l) in &g2l {
+                if !fixed[g as usize] {
+                    continue;
+                }
+                for &f in &vf[g as usize] {
+                    if own.contains(&f) {
+                        continue;
+                    }
+                    for &y in &mesh.triangles[f as usize] {
+                        if let Some(&ly) = g2l.get(&y) {
+                            if ly != l {
+                                ext.insert(ekey(l, ly));
+                            }
+                        }
+                    }
+                }
+            }
             let nt = t.len();
             let mut w = Work {
                 v: l2g.iter().map(|&g| mesh.vertices[g as usize]).collect(),
@@ -828,6 +854,7 @@ pub fn local_remesh(
                 in_reg: vec![true; nt],
                 feature: lfeat,
                 locked: llock,
+                ext,
                 target: l2g.iter().map(|&g| target[g as usize]).collect(),
                 input,
                 tol,
