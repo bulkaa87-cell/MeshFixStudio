@@ -89,6 +89,15 @@ fn tri_normal(p: &[Vec3; 3]) -> Vec3 {
     }
 }
 
+/// Sample points of a face for the distance to the input: the centroid, a
+/// point near each corner (4:1:1) and the edge midpoints.
+fn samples(p: &[Vec3; 3]) -> [Vec3; 7] {
+    let c = scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
+    let near = |i: usize| scale(add(scale(p[i], 4.0), add(p[(i + 1) % 3], p[(i + 2) % 3])), 1.0 / 6.0);
+    let mid = |i: usize| scale(add(p[i], p[(i + 1) % 3]), 0.5);
+    [c, near(0), near(1), near(2), mid(0), mid(1), mid(2)]
+}
+
 /// Smallest and largest angle of a triangle (degrees).
 pub fn angles(p: &[Vec3; 3]) -> (f64, f64) {
     let mut lo = 180.0f64;
@@ -138,16 +147,10 @@ impl<'a> Work<'a> {
         self.ring(a).len() as i64
     }
 
-    /// Largest distance of a face from the input (the same 4 sample points
+    /// Largest distance of a face from the input (the same 7 sample points
     /// as `on`).
     fn dev(&self, p: &[Vec3; 3]) -> f64 {
-        let c = scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
-        let mid = |i: usize| scale(add(p[i], p[(i + 1) % 3]), 0.5);
-        let mut d = self.input.closest(c).1;
-        for i in 0..3 {
-            d = d.max(self.input.closest(mid(i)).1);
-        }
-        d.sqrt()
+        samples(p).iter().map(|&s| self.input.closest(s).1).fold(0.0, f64::max).sqrt()
     }
 
     /// Put a free vertex that is off the input back on it, when its faces
@@ -209,12 +212,9 @@ impl<'a> Work<'a> {
         self.input.closest_where(p, r * r, |t| dot(tri_normal(t), n) > 0.9).unwrap_or(p)
     }
 
-    /// The centroid and the 3 edge midpoints of the face are within `r` of
-    /// the input.
+    /// The 7 sample points of the face are within `r` of the input.
     fn on(&self, p: &[Vec3; 3], r: f64) -> bool {
-        let c = scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
-        let mid = |i: usize| scale(add(p[i], p[(i + 1) % 3]), 0.5);
-        self.input.within(c, r) && (0..3).all(|i| self.input.within(mid(i), r))
+        samples(p).iter().all(|&s| self.input.within(s, r))
     }
 
     /// New faces (each with the normal of the face it comes from) can
@@ -296,6 +296,11 @@ impl<'a> Work<'a> {
         let (pa, pb) = (self.v[a as usize], self.v[b as usize]);
         let m0 = scale(add(pa, pb), 0.5);
         let (n1, n2) = (tri_normal(&self.pos(t1)), tri_normal(&self.pos(t2)));
+        // A fold (two faces almost on each other) is not split: each split
+        // would add two folded faces.
+        if on_line && dot(n1, n2) < -0.5 {
+            return false;
+        }
         let (pc, pd) = (self.v[c as usize], self.v[d as usize]);
         let mut at = None;
         let old = [self.pos(t1), self.pos(t2)];

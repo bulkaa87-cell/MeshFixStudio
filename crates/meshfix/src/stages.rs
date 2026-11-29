@@ -607,8 +607,8 @@ pub fn merge_bodies_winding(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeR
 }
 
 /// Largest distance of a remeshed face from the input (part of the box
-/// diagonal): about 0.01 mm on a model of 700 mm.
-const REMESH_TOL: f64 = 1.5e-5;
+/// diagonal): about 0.007 mm on a model of 700 mm, 0.02 mm on 2 m.
+const REMESH_TOL: f64 = 1e-5;
 /// Vertex rings around the changed faces that the local remesh may change.
 const REMESH_RINGS: usize = 2;
 /// Size of the cells that cut the region into components (part of the box
