@@ -22,6 +22,7 @@ pub mod folds;
 pub mod math;
 pub mod mesh;
 pub mod planar;
+pub mod remesh;
 #[cfg(feature = "python")]
 mod py;
 pub mod rims;

@@ -1516,3 +1516,100 @@ fn folded_lid_is_cut_out() {
     assert_eq!(m.defect_edges(), 0);
     assert!((volume(&m) - 1000.0).abs() < 0.1, "{}", volume(&m));
 }
+
+// ---- T53: local isotropic remesh -------------------------------------------
+
+/// A point of the curved sheet z = sqrt(30^2 - x^2) - 30.
+fn curved(x: f64, y: f64) -> Vec3 {
+    [x, y, (900.0 - x * x).sqrt() - 30.0]
+}
+
+/// Grid on the curved sheet over [-10, 10]^2 with the step 20/n, normals up.
+/// Cells with both indices in `hole` are left out.
+fn curved_grid(n: usize, hole: Option<(usize, usize)>) -> Mesh {
+    let h = 20.0 / n as f64;
+    let id = |i: usize, j: usize| (j * (n + 1) + i) as u32;
+    let mut v = Vec::new();
+    for j in 0..=n {
+        for i in 0..=n {
+            v.push(curved(-10.0 + i as f64 * h, -10.0 + j as f64 * h));
+        }
+    }
+    let mut t = Vec::new();
+    for j in 0..n {
+        for i in 0..n {
+            if let Some((a, b)) = hole {
+                if (a..b).contains(&i) && (a..b).contains(&j) {
+                    continue;
+                }
+            }
+            t.push([id(i, j), id(i + 1, j), id(i + 1, j + 1)]);
+            t.push([id(i, j), id(i + 1, j + 1), id(i, j + 1)]);
+        }
+    }
+    Mesh::new(v, t)
+}
+
+/// The step-1 grid with the square [-5, 5]^2 filled by a zipper of long,
+/// thin faces between its two halves of the rim. Returns the mesh and the
+/// changed faces.
+fn sliver_patch() -> (Mesh, Vec<bool>) {
+    let n = 20;
+    let mut m = curved_grid(n, Some((5, 15)));
+    let id = |i: usize, j: usize| (j * (n + 1) + i) as u32;
+    // Chain A: bottom then right side; chain B: left then top side.
+    let mut a: Vec<u32> = (5..=15).map(|i| id(i, 5)).collect();
+    a.extend((6..=15).map(|j| id(15, j)));
+    let mut b: Vec<u32> = (5..=15).map(|j| id(5, j)).collect();
+    b.extend((6..=15).map(|i| id(i, 15)));
+    let base = m.triangles.len();
+    // Both chains start at the corner (-5, -5) and end at (5, 5).
+    let (ma, mb) = (a.len() - 1, b.len() - 1);
+    m.triangles.push([a[0], a[1], b[1]]);
+    let (mut i, mut j) = (1, 1);
+    while i < ma - 1 || j < mb - 1 {
+        if i < ma - 1 && (j == mb - 1 || (i + 1) as f64 / ma as f64 <= (j + 1) as f64 / mb as f64) {
+            m.triangles.push([a[i], a[i + 1], b[j]]);
+            i += 1;
+        } else {
+            m.triangles.push([a[i], b[j + 1], b[j]]);
+            j += 1;
+        }
+    }
+    m.triangles.push([a[i], a[ma], b[j]]);
+    let changed: Vec<bool> = (0..m.triangles.len()).map(|f| f >= base).collect();
+    (m, changed)
+}
+
+fn patch_min_angle(m: &Mesh) -> f64 {
+    (0..m.triangles.len())
+        .filter(|&f| {
+            let [a, b, c] = m.tri_pos(f);
+            let x = (a[0] + b[0] + c[0]) / 3.0;
+            let y = (a[1] + b[1] + c[1]) / 3.0;
+            x.abs() < 5.0 && y.abs() < 5.0
+        })
+        .map(|f| crate::remesh::angles(&m.tri_pos(f)).0)
+        .fold(180.0, f64::min)
+}
+
+#[test]
+fn local_remesh_makes_sliver_fill_round() {
+    let input = curved_grid(40, None);
+    let tree = crate::aabb::TriTree::from_mesh(&input);
+    let (mut m, changed) = sliver_patch();
+    let ef0 = m.edge_faces();
+    assert!(ef0.values().all(|fs| fs.len() <= 2));
+    let open0 = ef0.values().filter(|fs| fs.len() == 1).count();
+    let before = patch_min_angle(&m);
+    assert!(before < 10.0, "{before}");
+    let rep = crate::remesh::local_remesh(&mut m, &tree, &changed, 2, 0.01);
+    let after = patch_min_angle(&m);
+    let ef = m.edge_faces();
+    assert_eq!(ef.values().filter(|fs| fs.len() == 1).count(), open0, "{rep:?}");
+    assert!(ef.values().all(|fs| fs.len() <= 2), "{rep:?}");
+    assert!(after > 25.0, "min angle {before} -> {after}, {rep:?}");
+    // The new faces lie on the input within 0.01, or nearer than before.
+    let (boxes, _) = off_surface_faces(&m, &tree, 0.05);
+    assert!(boxes.is_empty(), "{} faces off, {rep:?}", boxes.len());
+}

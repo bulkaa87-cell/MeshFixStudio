@@ -577,12 +577,13 @@ pub fn merge_bodies_winding(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeR
     let (boxes, area1) = off_surface_faces(mesh, &tree, OFF_SURFACE_TOL * diag);
     if boxes.is_empty() {
         remove_folded_lids(mesh, &tree, OFF_SURFACE_TOL * diag);
+        local_remesh_step(mesh, &input, &tree, diag);
         return first;
     }
     let pad = OFF_ZONE_PAD * diag;
     let zones: Vec<(Vec3, Vec3)> =
         boxes.iter().map(|(l, h)| ([l[0] - pad, l[1] - pad, l[2] - pad], [h[0] + pad, h[1] + pad, h[2] + pad])).collect();
-    let mut second = input;
+    let mut second = input.clone();
     crate::planar::CONTACT_ZONES.with(|z| *z.borrow_mut() = zones);
     let rep2 = winding_pass(&mut second);
     crate::planar::CONTACT_ZONES.with(|z| z.borrow_mut().clear());
@@ -601,7 +602,43 @@ pub fn merge_bodies_winding(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeR
         first
     };
     remove_folded_lids(mesh, &tree, OFF_SURFACE_TOL * diag);
+    local_remesh_step(mesh, &input, &tree, diag);
     rep
+}
+
+/// Largest distance of a remeshed face from the input (part of the box
+/// diagonal): about 0.02 mm on a model of 600 mm.
+const REMESH_TOL: f64 = 2.5e-5;
+/// Vertex rings around the changed faces that the local remesh may change.
+const REMESH_RINGS: usize = 2;
+
+/// Local isotropic remesh of the faces that the union and the fills made
+/// (remesh.rs, T53). The result is used only with the same bodies, the same
+/// volume, not more open or non-manifold edges, and no new crossing faces.
+/// Off by default while it is tested: MESHFIX_LOCAL_REMESH=1 turns it on.
+fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree, diag: f64) {
+    if std::env::var_os("MESHFIX_LOCAL_REMESH").is_none() || mesh.triangles.is_empty() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let keys: HashSet<[u64; 9]> = (0..input.triangles.len()).map(|f| crate::planar::face_key(input, f)).collect();
+    let changed: Vec<bool> =
+        (0..mesh.triangles.len()).map(|f| !keys.contains(&crate::planar::face_key(mesh, f))).collect();
+    drop(keys);
+    let before = mesh.clone();
+    let rep = crate::remesh::local_remesh(mesh, tree, &changed, REMESH_RINGS, REMESH_TOL * diag);
+    let shells_of = |m: &Mesh| components(m, &m.edge_faces()).len();
+    let (v0, v1) = (crate::signed_volume(&before), crate::signed_volume(mesh));
+    let ok = mesh.defect_edges() <= before.defect_edges()
+        && shells_of(mesh) == shells_of(&before)
+        && (v1 - v0).abs() <= LID_VOLUME * v0.abs()
+        && new_crossings(&before, mesh) == 0;
+    if std::env::var_os("MESHFIX_TIMING").is_some() {
+        eprintln!("winding local remesh {rep:?}: used {ok}, {:.1} s", t0.elapsed().as_secs_f64());
+    }
+    if !ok {
+        *mesh = before;
+    }
 }
 
 /// Unit normal of a triangle (zero for a face without area).
