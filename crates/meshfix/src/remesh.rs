@@ -52,6 +52,9 @@ pub struct RemeshReport {
     pub collapses: usize,
     pub flips: usize,
     pub moves: usize,
+    /// Components of the region, and those put back (new faces crossed).
+    pub components: usize,
+    pub put_back: usize,
 }
 
 struct Work<'a> {
@@ -619,10 +622,33 @@ impl<'a> Work<'a> {
     }
 }
 
+/// The result of the remesh of one component: its faces (local vertex ids),
+/// the new positions of its original vertices that moved, and its new
+/// vertices.
+struct CompOut {
+    l2g: Vec<u32>,
+    moved: Vec<(u32, Vec3)>,
+    new_v: Vec<Vec3>,
+    tris: Vec<[u32; 3]>,
+    rep: RemeshReport,
+}
+
 /// Remesh the region: the faces with `changed` set and `rings` vertex rings
-/// around them. Returns the new mesh in place and a report. `tol`: largest
-/// distance of a face from the input. The caller checks the result.
-pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], forbid: &[bool], rings: usize, tol: f64) -> RemeshReport {
+/// around them, without the faces with `forbid` set. `tol`: largest
+/// distance of a face from the input. `cell`: the region is cut into
+/// components of at most this size (the edges between them stay); the
+/// components are remeshed in parallel, and a component whose new faces
+/// cross other faces is put back as it was. The caller checks the result.
+pub fn local_remesh(
+    mesh: &mut Mesh,
+    input: &TriTree,
+    changed: &[bool],
+    forbid: &[bool],
+    rings: usize,
+    tol: f64,
+    cell: f64,
+) -> RemeshReport {
+    use rayon::prelude::*;
     let nv = mesh.vertices.len();
     let nf = mesh.triangles.len();
     let mut vf: Vec<Vec<u32>> = vec![Vec::new(); nv];
@@ -631,7 +657,7 @@ pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], forbid: 
             vf[x as usize].push(f as u32);
         }
     }
-    // Region: changed faces + rings.
+    // Region: changed faces + rings, without the forbidden faces.
     let mut in_reg: Vec<bool> = changed.to_vec();
     for _ in 0..rings {
         let mut mark = vec![false; nv];
@@ -648,7 +674,56 @@ pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], forbid: 
             }
         }
     }
+    for (f, r) in in_reg.iter_mut().enumerate() {
+        if forbid.get(f).copied().unwrap_or(false) {
+            *r = false;
+        }
+    }
+    // Components: region faces joined by edges with two region faces in one
+    // cell of the grid.
+    let lo = mesh.bbox().map_or([0.0; 3], |b| b.0);
+    let cell_of = |f: usize| {
+        let [a, b, c] = mesh.tri_pos(f);
+        let m = scale(add(add(a, b), c), 1.0 / 3.0);
+        [0, 1, 2].map(|k| ((m[k] - lo[k]) / cell).floor() as i64)
+    };
+    let cells: Vec<[i64; 3]> = (0..nf).map(|f| if in_reg[f] { cell_of(f) } else { [0; 3] }).collect();
     let ef = mesh.edge_faces();
+    let mut par: Vec<u32> = (0..nf as u32).collect();
+    fn find(p: &mut [u32], mut x: u32) -> u32 {
+        while p[x as usize] != x {
+            p[x as usize] = p[p[x as usize] as usize];
+            x = p[x as usize];
+        }
+        x
+    }
+    for fs in ef.values() {
+        if fs.len() == 2 && in_reg[fs[0] as usize] && in_reg[fs[1] as usize] && cells[fs[0] as usize] == cells[fs[1] as usize] {
+            let (a, b) = (find(&mut par, fs[0]), find(&mut par, fs[1]));
+            if a != b {
+                par[a.max(b) as usize] = a.min(b);
+            }
+        }
+    }
+    let mut comp = vec![u32::MAX; nf];
+    let mut comps: Vec<Vec<u32>> = Vec::new();
+    {
+        let mut id: HashMap<u32, u32> = HashMap::new();
+        for f in 0..nf {
+            if !in_reg[f] {
+                continue;
+            }
+            let r = find(&mut par, f as u32);
+            let c = *id.entry(r).or_insert_with(|| {
+                comps.push(Vec::new());
+                (comps.len() - 1) as u32
+            });
+            comp[f] = c;
+            comps[c as usize].push(f as u32);
+        }
+    }
+    // Locked edges and fixed vertices: open and non-manifold edges, the rim
+    // of the region and the edges between components. Feature edges.
     let mut feature: HashSet<EdgeKey> = HashSet::new();
     let mut locked: HashSet<EdgeKey> = HashSet::new();
     let mut fixed = vec![false; nv];
@@ -658,13 +733,32 @@ pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], forbid: 
         if reg == 0 {
             continue;
         }
-        if fs.len() != 2 || reg != fs.len() {
+        if fs.len() != 2 || reg != fs.len() || comp[fs[0] as usize] != comp[fs[1] as usize] {
             locked.insert((a, b));
             fixed[a as usize] = true;
             fixed[b as usize] = true;
         } else if dot(fn_(fs[0]), fn_(fs[1])) < FEATURE_DEG.to_radians().cos() {
             feature.insert((a, b));
             locked.insert((a, b));
+        }
+    }
+    // A vertex of faces of two components or of a face outside the region.
+    for x in 0..nv {
+        let mut c0 = None;
+        for &f in &vf[x] {
+            let c = comp[f as usize];
+            if c == u32::MAX {
+                fixed[x] = true;
+                break;
+            }
+            match c0 {
+                None => c0 = Some(c),
+                Some(d) if d != c => {
+                    fixed[x] = true;
+                    break;
+                }
+                _ => {}
+            }
         }
     }
     // Feature vertices: on a line (2 feature edges) or a corner (other).
@@ -675,13 +769,6 @@ pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], forbid: 
     }
     let mut free = vec![false; nv];
     let mut line = vec![false; nv];
-    for (f, t) in mesh.triangles.iter().enumerate() {
-        if !in_reg[f] {
-            for &x in t {
-                fixed[x as usize] = true;
-            }
-        }
-    }
     for x in 0..nv {
         if vf[x].is_empty() || fixed[x] {
             continue;
@@ -692,6 +779,143 @@ pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], forbid: 
             _ => {}
         }
     }
+    let target = target_lengths(mesh, &vf, changed, &in_reg);
+    // Remesh each component alone, in parallel.
+    let outs: Vec<CompOut> = comps
+        .par_iter()
+        .map(|faces| {
+            let mut g2l: HashMap<u32, u32> = HashMap::new();
+            let mut l2g: Vec<u32> = Vec::new();
+            let mut t: Vec<[u32; 3]> = Vec::with_capacity(faces.len());
+            for &f in faces {
+                let tri = mesh.triangles[f as usize].map(|x| {
+                    *g2l.entry(x).or_insert_with(|| {
+                        l2g.push(x);
+                        (l2g.len() - 1) as u32
+                    })
+                });
+                t.push(tri);
+            }
+            let n = l2g.len();
+            let mut lvf: Vec<Vec<u32>> = vec![Vec::new(); n];
+            for (f, tri) in t.iter().enumerate() {
+                for &x in tri {
+                    lvf[x as usize].push(f as u32);
+                }
+            }
+            let mut lfeat: HashSet<EdgeKey> = HashSet::new();
+            let mut llock: HashSet<EdgeKey> = HashSet::new();
+            for tri in &t {
+                for i in 0..3 {
+                    let (a, b) = (tri[i], tri[(i + 1) % 3]);
+                    let g = ekey(l2g[a as usize], l2g[b as usize]);
+                    if feature.contains(&g) {
+                        lfeat.insert(ekey(a, b));
+                    }
+                    if locked.contains(&g) {
+                        llock.insert(ekey(a, b));
+                    }
+                }
+            }
+            let nt = t.len();
+            let mut w = Work {
+                v: l2g.iter().map(|&g| mesh.vertices[g as usize]).collect(),
+                t,
+                alive: vec![true; nt],
+                vf: lvf,
+                free: l2g.iter().map(|&g| free[g as usize]).collect(),
+                line: l2g.iter().map(|&g| line[g as usize]).collect(),
+                in_reg: vec![true; nt],
+                feature: lfeat,
+                locked: llock,
+                target: l2g.iter().map(|&g| target[g as usize]).collect(),
+                input,
+                tol,
+                rep: RemeshReport { region_faces: nt, ..Default::default() },
+            };
+            w.run();
+            let moved: Vec<(u32, Vec3)> = (0..n)
+                .filter(|&i| w.v[i] != mesh.vertices[l2g[i] as usize])
+                .map(|i| (l2g[i], w.v[i]))
+                .collect();
+            let new_v = w.v[n..].to_vec();
+            let tris: Vec<[u32; 3]> = w.t.iter().zip(&w.alive).filter(|(_, &a)| a).map(|(t, _)| *t).collect();
+            CompOut { l2g, moved, new_v, tris, rep: w.rep }
+        })
+        .collect();
+    // Put the components together. A component whose new faces cross other
+    // faces is put back as it was (4 rounds at most).
+    let old_keys: HashSet<[u64; 9]> = (0..nf).map(|f| crate::planar::face_key(mesh, f)).collect();
+    let assemble = |use_c: &[bool]| -> (Mesh, Vec<u32>) {
+        let mut v = mesh.vertices.clone();
+        let mut t: Vec<[u32; 3]> = Vec::with_capacity(nf);
+        let mut owner: Vec<u32> = Vec::with_capacity(nf);
+        for f in 0..nf {
+            if comp[f] == u32::MAX || !use_c[comp[f] as usize] {
+                t.push(mesh.triangles[f]);
+                owner.push(u32::MAX);
+            }
+        }
+        for (c, o) in outs.iter().enumerate() {
+            if !use_c[c] {
+                continue;
+            }
+            for &(g, p) in &o.moved {
+                v[g as usize] = p;
+            }
+            let base = v.len() as u32;
+            v.extend_from_slice(&o.new_v);
+            let n = o.l2g.len() as u32;
+            for tri in &o.tris {
+                t.push(tri.map(|x| if x < n { o.l2g[x as usize] } else { base + (x - n) }));
+                owner.push(c as u32);
+            }
+        }
+        (Mesh::new(v, t), owner)
+    };
+    let mut use_c = vec![true; outs.len()];
+    let mut result = assemble(&use_c);
+    for _ in 0..4 {
+        let (m, owner) = &result;
+        let active: Vec<bool> = (0..m.triangles.len())
+            .map(|f| owner[f] != u32::MAX && !old_keys.contains(&crate::planar::face_key(m, f)))
+            .collect();
+        let pairs = crate::alphawrap::crossing_pairs_opt(m, Some(&active), false);
+        if pairs.is_empty() {
+            break;
+        }
+        for (f, g) in pairs {
+            for h in [f, g] {
+                let c = owner[h as usize];
+                if c != u32::MAX {
+                    use_c[c as usize] = false;
+                }
+            }
+        }
+        result = assemble(&use_c);
+    }
+    let mut rep = RemeshReport { region_faces: in_reg.iter().filter(|&&r| r).count(), ..Default::default() };
+    for (o, &u) in outs.iter().zip(&use_c) {
+        if u {
+            rep.splits += o.rep.splits;
+            rep.collapses += o.rep.collapses;
+            rep.flips += o.rep.flips;
+            rep.moves += o.rep.moves;
+        }
+    }
+    rep.components = outs.len();
+    rep.put_back = use_c.iter().filter(|&&u| !u).count();
+    *mesh = result.0;
+    mesh.compact();
+    rep
+}
+
+/// Target edge length at each vertex. At a vertex of a face that did not
+/// change: the mean length of its edges in such faces (the size of the
+/// input mesh there). Other vertices get the mean of their known neighbors,
+/// ring by ring. Then 2 passes of averaging over the ring in the region.
+fn target_lengths(mesh: &Mesh, vf: &[Vec<u32>], changed: &[bool], in_reg: &[bool]) -> Vec<f64> {
+    let nv = mesh.vertices.len();
     let mut reg_v = vec![false; nv];
     for (f, t) in mesh.triangles.iter().enumerate() {
         if in_reg[f] {
@@ -700,11 +924,6 @@ pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], forbid: 
             }
         }
     }
-    let in_reg_v = |x: usize| reg_v[x];
-    // Target edge length. At a vertex of a face that did not change: the
-    // mean length of its edges in such faces (the size of the input mesh
-    // there). Other vertices get the mean of their known neighbors, ring by
-    // ring. Then 2 passes of averaging over the ring.
     let mut target = vec![f64::NAN; nv];
     for x in 0..nv {
         let (mut s, mut k) = (0.0, 0);
@@ -753,14 +972,18 @@ pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], forbid: 
     // A part with only changed faces: the mean edge length of all faces.
     let mean_all = {
         let (mut s, mut k) = (0.0, 0usize);
-        for f in 0..nf {
+        for f in 0..mesh.triangles.len() {
             let p = mesh.tri_pos(f);
             for i in 0..3 {
                 s += dist(p[i], p[(i + 1) % 3]);
                 k += 1;
             }
         }
-        if k > 0 { s / k as f64 } else { 1.0 }
+        if k > 0 {
+            s / k as f64
+        } else {
+            1.0
+        }
     };
     for l in target.iter_mut() {
         if l.is_nan() {
@@ -770,37 +993,12 @@ pub fn local_remesh(mesh: &mut Mesh, input: &TriTree, changed: &[bool], forbid: 
     for _ in 0..2 {
         let old = target.clone();
         for x in 0..nv {
-            if !in_reg_v(x) {
+            if !reg_v[x] {
                 continue;
             }
             let n = nbrs(x);
             target[x] = (old[x] + n.iter().map(|&y| old[y]).sum::<f64>()) / (1 + n.len()) as f64;
         }
     }
-    for (f, r) in in_reg.iter_mut().enumerate() {
-        if forbid.get(f).copied().unwrap_or(false) {
-            *r = false;
-        }
-    }
-    let region_faces = in_reg.iter().filter(|&&r| r).count();
-    let mut w = Work {
-        v: mesh.vertices.clone(),
-        t: mesh.triangles.clone(),
-        alive: vec![true; nf],
-        vf,
-        free,
-        line,
-        in_reg,
-        feature,
-        locked,
-        target,
-        input,
-        tol,
-        rep: RemeshReport { region_faces, ..Default::default() },
-    };
-    w.run();
-    mesh.vertices = w.v;
-    mesh.triangles = w.t.into_iter().zip(w.alive).filter(|(_, a)| *a).map(|(t, _)| t).collect();
-    mesh.compact();
-    w.rep
+    target
 }

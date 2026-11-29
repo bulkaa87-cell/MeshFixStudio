@@ -611,12 +611,10 @@ pub fn merge_bodies_winding(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeR
 const REMESH_TOL: f64 = 1.5e-5;
 /// Vertex rings around the changed faces that the local remesh may change.
 const REMESH_RINGS: usize = 2;
-/// Tries of the local remesh: after each try with crossing faces, the
-/// faces near them stay as they are in the next try.
-const REMESH_TRIES: usize = 3;
-/// Size of the zone around a crossing face that stays (part of the box
-/// diagonal).
-const REMESH_CROSS_PAD: f64 = 2e-3;
+/// Size of the cells that cut the region into components (part of the box
+/// diagonal). The components are remeshed in parallel, and a component
+/// with crossing faces is put back as it was.
+const REMESH_CELL: f64 = 0.02;
 /// A second sheet of the input nearer than this many REMESH_TOL keeps the
 /// faces as they are.
 const REMESH_SHEET_TOLS: f64 = 10.0;
@@ -685,73 +683,28 @@ fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree,
             })
             .collect()
     };
-    let mut forbid = forbid_v;
-    let pad = REMESH_CROSS_PAD * diag;
-    for k in 0..REMESH_TRIES {
-        let mut m = before.clone();
-        let rep = crate::remesh::local_remesh(&mut m, tree, &changed, &forbid, REMESH_RINGS, REMESH_TOL * diag);
-        let (v1, d1, s1) = (crate::signed_volume(&m), m.defect_edges(), shells_of(&m));
-        let shape_ok = d1 <= d0 && s1 == s0 && (v1 - v0).abs() <= LID_VOLUME * v0.abs();
-        let cross: Vec<(u32, u32)> = if shape_ok {
-            let key = |m: &Mesh, f: usize| crate::planar::face_key(m, f);
-            let old: HashSet<[u64; 9]> = (0..before.triangles.len()).map(|f| key(&before, f)).collect();
-            let active: Vec<bool> = (0..m.triangles.len()).map(|f| !old.contains(&key(&m, f))).collect();
-            crate::alphawrap::crossing_pairs_opt(&m, Some(&active), false)
-        } else {
-            Vec::new()
-        };
-        let ok = shape_ok && cross.is_empty();
-        if std::env::var_os("MESHFIX_TIMING").is_some() {
-            eprintln!(
-                "winding local remesh try {k}: {rep:?}: defects {d0}->{d1}, shells {s0}->{s1}, volume {v0:.6e}->{v1:.6e}, crossing pairs {}, faces {}->{}, used {ok}, {:.1} s",
-                cross.len(),
-                before.triangles.len(),
-                m.triangles.len(),
-                t0.elapsed().as_secs_f64()
-            );
-        }
-        if std::env::var_os("MESHFIX_TIMING").is_some() {
-            for &(f, g) in cross.iter().take(8) {
-                let c = |m: &Mesh, f: u32| {
-                    let [a, b, c] = m.tri_pos(f as usize);
-                    scale(add(add(a, b), c), 1.0 / 3.0)
-                };
-                let (pf, pg) = (m.tri_pos(f as usize), m.tri_pos(g as usize));
-                eprintln!(
-                    "  crossing at {:?}: normals dot {:.3}, areas {:.2e} {:.2e}",
-                    c(&m, f),
-                    dot(unit_normal(&pf), unit_normal(&pg)),
-                    tri_area(pf[0], pf[1], pf[2]),
-                    tri_area(pg[0], pg[1], pg[2])
-                );
-            }
-        }
-        if ok {
-            *mesh = m;
-            return;
-        }
-        if !shape_ok {
-            return;
-        }
-        // Boxes of the crossing faces.
-        let boxes: Vec<(Vec3, Vec3)> = cross
-            .iter()
-            .flat_map(|&(f, g)| [f, g])
-            .map(|f| {
-                let p = m.tri_pos(f as usize);
-                let lo = [0, 1, 2].map(|k| p[0][k].min(p[1][k]).min(p[2][k]) - pad);
-                let hi = [0, 1, 2].map(|k| p[0][k].max(p[1][k]).max(p[2][k]) + pad);
-                (lo, hi)
-            })
-            .collect();
-        for (f, c) in cen.iter().enumerate() {
-            if boxes.iter().any(|(lo, hi)| (0..3).all(|k| c[k] >= lo[k] && c[k] <= hi[k])) {
-                forbid[f] = true;
-            }
-        }
+    let forbid = forbid_v;
+    let mut m = before.clone();
+    let rep = crate::remesh::local_remesh(&mut m, tree, &changed, &forbid, REMESH_RINGS, tol, REMESH_CELL * diag);
+    let (v1, d1, s1) = (crate::signed_volume(&m), m.defect_edges(), shells_of(&m));
+    let shape_ok = d1 <= d0 && s1 == s0 && (v1 - v0).abs() <= LID_VOLUME * v0.abs();
+    let cross = if shape_ok { new_crossings(&before, &m) } else { 0 };
+    let ok = shape_ok && cross == 0;
+    if std::env::var_os("MESHFIX_TIMING").is_some() {
+        eprintln!(
+            "winding local remesh {rep:?}: defects {d0}->{d1}, shells {s0}->{s1}, volume {v0:.6e}->{v1:.6e}, crossing pairs {cross}, faces {}->{}, used {ok}, {:.1} s",
+            before.triangles.len(),
+            m.triangles.len(),
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    if let Some(p) = std::env::var_os("MESHFIX_DUMP_REMESH") {
+        let _ = m.write_obj(std::path::Path::new(&p));
+    }
+    if ok {
+        *mesh = m;
     }
 }
-
 /// Unit normal of a triangle (zero for a face without area).
 fn unit_normal(p: &[Vec3; 3]) -> Vec3 {
     let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));

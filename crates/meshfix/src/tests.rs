@@ -1603,7 +1603,7 @@ fn local_remesh_makes_sliver_fill_round() {
     let open0 = ef0.values().filter(|fs| fs.len() == 1).count();
     let before = patch_min_angle(&m);
     assert!(before < 10.0, "{before}");
-    let rep = crate::remesh::local_remesh(&mut m, &tree, &changed, &[], 2, 0.01);
+    let rep = crate::remesh::local_remesh(&mut m, &tree, &changed, &[], 2, 0.01, 1e9);
     let after = patch_min_angle(&m);
     if std::env::var_os("T53_DEBUG").is_some() {
         let mut fs: Vec<(f64, usize)> = (0..m.triangles.len()).map(|f| (crate::remesh::angles(&m.tri_pos(f)).0, f)).collect();
