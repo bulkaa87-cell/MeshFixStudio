@@ -1438,3 +1438,81 @@ fn contact_border_repair_stays_on_the_surface() {
     assert!(boxes.is_empty(), "{} faces off the input", boxes.len());
     assert!((volume(&m) - 2000.0).abs() < 1e-6, "{}", volume(&m));
 }
+
+// ---- T53: thin shells on the skin and folded lids ------------------------
+
+#[test]
+fn thin_shell_on_the_surface_goes() {
+    let big = cube(10.0, [0.0; 3]);
+    // A thin closed slab (2 x 2 x 0.001) on the top face, and a small cube
+    // (not thin) on the top face too.
+    let slab = prism(&[[4.0, 10.0 - 0.001], [6.0, 10.0 - 0.001], [6.0, 10.0], [4.0, 10.0]], 4.0, 6.0);
+    let small = cube(1.0, [1.0, 1.0, 10.0]);
+    let mut m = join(&join(&big, &slab), &small);
+    let n = remove_shells_on_surface(&mut m, 0.01);
+    assert_eq!(n, 1);
+    assert_eq!(m.triangles.len(), 24);
+}
+
+/// A box 10 x 10 x 10 whose top folds like a Z between x 4 and x 6: the top
+/// goes to x 6, back to x 4 a little lower (the lid, it faces down), then on
+/// to x 10. Closed and consistent, but the lid faces into the body.
+fn z_fold_box() -> Mesh {
+    let prof = [[0.0, 0.0], [10.0, 0.0], [10.0, 9.999], [4.0, 9.999], [6.0, 9.9995], [0.0, 10.0]];
+    let n = prof.len() as u32;
+    let mut v: Vec<Vec3> = Vec::new();
+    // The profile at y = 0, 5 and 10, so that the top has faces of a
+    // normal size.
+    for y in [0.0, 5.0, 10.0] {
+        v.extend(prof.iter().map(|p| [p[0], y, p[1]]));
+    }
+    let mut t = Vec::new();
+    for s in 0..2u32 {
+        let (a0, b0) = (s * n, (s + 1) * n);
+        for i in 0..n {
+            let j = (i + 1) % n;
+            t.push([a0 + i, a0 + j, b0 + j]);
+            t.push([a0 + i, b0 + j, b0 + i]);
+        }
+    }
+    // End caps: fans from vertex 5 (the profile is not simple at the fold;
+    // the fan face at the fold has almost no area).
+    let c = 2 * n;
+    for k in 0..n - 2 {
+        t.push([5, k + 1, k]);
+        t.push([c + 5, c + k, c + k + 1]);
+    }
+    let mut m = Mesh::new(v, t);
+    if volume(&m) < 0.0 {
+        for f in &mut m.triangles {
+            f.swap(1, 2);
+        }
+    }
+    m
+}
+
+#[test]
+fn folded_lid_is_cut_out() {
+    let input = cube(10.0, [0.0; 3]);
+    let tree = crate::aabb::TriTree::from_mesh(&input);
+    let tol = 0.01;
+    let mut m = z_fold_box();
+    let inv_area = |m: &Mesh| -> f64 {
+        let inv = inverted_faces(m, &tree, tol);
+        (0..m.triangles.len())
+            .filter(|&f| inv[f])
+            .map(|f| {
+                let [a, b, c] = m.tri_pos(f);
+                tri_area(a, b, c)
+            })
+            .sum()
+    };
+    // The lid: 2 x 10.
+    assert!(inv_area(&m) > 19.0, "{}", inv_area(&m));
+    let n = remove_folded_lids(&mut m, &tree, tol);
+    assert!(n > 0);
+    // Only the cap face at the fold (almost no area) can stay.
+    assert!(inv_area(&m) < 0.01, "{}", inv_area(&m));
+    assert_eq!(m.defect_edges(), 0);
+    assert!((volume(&m) - 1000.0).abs() < 0.1, "{}", volume(&m));
+}

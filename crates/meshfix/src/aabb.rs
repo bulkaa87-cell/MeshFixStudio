@@ -347,6 +347,34 @@ impl TriTree {
         false
     }
 
+    /// Is there a triangle of the input at distance <= r from p for which
+    /// `test` is true?
+    pub fn any_within(&self, p: Vec3, r: f64, test: impl Fn(&[Vec3; 3]) -> bool) -> bool {
+        let r2 = r * r;
+        if self.tris.is_empty() {
+            return false;
+        }
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let nd = &self.nodes[ni as usize];
+            if box_dist2(p, nd.lo, nd.hi) > r2 {
+                continue;
+            }
+            if nd.count > 0 {
+                for t in &self.tris[nd.first as usize..(nd.first + nd.count) as usize] {
+                    if dist2(p, closest_on_tri(p, t[0], t[1], t[2])) <= r2 && test(t) {
+                        return true;
+                    }
+                }
+            } else {
+                stack.push(nd.first);
+                stack.push(nd.first + 1);
+            }
+        }
+        false
+    }
+
     /// Does the solid tetrahedron touch a triangle of the input?
     /// `ball` = (center, squared radius) of a ball that holds the
     /// tetrahedron (for example its circumsphere): it removes most

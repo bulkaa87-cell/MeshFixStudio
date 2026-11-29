@@ -576,6 +576,7 @@ pub fn merge_bodies_winding(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeR
     let tree = crate::aabb::TriTree::from_mesh(&input);
     let (boxes, area1) = off_surface_faces(mesh, &tree, OFF_SURFACE_TOL * diag);
     if boxes.is_empty() {
+        remove_folded_lids(mesh, &tree, OFF_SURFACE_TOL * diag);
         return first;
     }
     let pad = OFF_ZONE_PAD * diag;
@@ -593,12 +594,228 @@ pub fn merge_bodies_winding(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeR
             boxes.len()
         );
     }
-    if use_second {
+    let rep = if use_second {
         *mesh = second;
         rep2
     } else {
         first
+    };
+    remove_folded_lids(mesh, &tree, OFF_SURFACE_TOL * diag);
+    rep
+}
+
+/// Unit normal of a triangle (zero for a face without area).
+fn unit_normal(p: &[Vec3; 3]) -> Vec3 {
+    let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+    let l = norm(n);
+    if l > 0.0 {
+        scale(n, 1.0 / l)
+    } else {
+        [0.0; 3]
     }
+}
+
+/// Faces of `mesh` on the input surface that face the other way: an input
+/// face within `tol` of the centroid has the opposite normal, and no input
+/// face within `tol` has a normal to the same side.
+pub fn inverted_faces(mesh: &Mesh, input: &crate::aabb::TriTree, tol: f64) -> Vec<bool> {
+    use rayon::prelude::*;
+    (0..mesh.triangles.len())
+        .into_par_iter()
+        .map(|f| {
+            let p = mesh.tri_pos(f);
+            let n = unit_normal(&p);
+            if n == [0.0; 3] {
+                return false;
+            }
+            let c = scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
+            input.any_within(c, tol, |t| dot(unit_normal(t), n) < -0.9)
+                && !input.any_within(c, tol, |t| dot(unit_normal(t), n) > 0.9)
+        })
+        .collect()
+}
+
+fn inverted_area(mesh: &Mesh, inv: &[bool]) -> f64 {
+    (0..mesh.triangles.len())
+        .filter(|&f| inv[f])
+        .map(|f| {
+            let [a, b, c] = mesh.tri_pos(f);
+            tri_area(a, b, c)
+        })
+        .sum()
+}
+
+/// cos of the largest angle between a face and the input face under it
+/// for which remove_folded_lids takes the face as "not bent" (30 deg).
+const BENT_COS: f64 = 0.866;
+
+/// Largest change of the volume (part of it) by remove_folded_lids.
+const LID_VOLUME: f64 = 1e-4;
+
+/// The faces that lie within this many `tol` of a lid are cut out with it.
+const LID_COVER: f64 = 4.0;
+
+/// Remove the lids of flat pockets (T53). Where the labels keep two sheets
+/// on top of each other (two bodies with one curved face), the hole fill
+/// can close the pocket between them with a lid that faces into the body.
+/// Such a lid is on the input surface, but it faces the other way: it
+/// shows as a dark patch on the skin. The lids and the faces under them
+/// are cut out and the hole is filled again. The result is kept only with
+/// less inverted area, not more open or non-manifold edges, and no new
+/// crossing faces. Returns the number of faces cut out (0: not changed).
+pub fn remove_folded_lids(mesh: &mut Mesh, input: &crate::aabb::TriTree, tol: f64) -> usize {
+    use rayon::prelude::*;
+    if std::env::var_os("MESHFIX_NO_LID_FIX").is_some() {
+        return 0;
+    }
+    let inv = inverted_faces(mesh, input, tol);
+    let a0 = inverted_area(mesh, &inv);
+    if a0 == 0.0 {
+        return 0;
+    }
+    // Pockets: lid faces joined by shared vertices. Each pocket is cut out
+    // and filled again alone, and it is kept only when its region gets
+    // better.
+    let lid_ids: Vec<usize> = (0..mesh.triangles.len()).filter(|&f| inv[f]).collect();
+    let mut par: HashMap<u32, u32> = HashMap::new();
+    fn root(par: &mut HashMap<u32, u32>, mut x: u32) -> u32 {
+        while let Some(&p) = par.get(&x) {
+            if p == x {
+                break;
+            }
+            x = p;
+        }
+        x
+    }
+    for &f in &lid_ids {
+        let t = mesh.triangles[f];
+        for &x in &t {
+            par.entry(x).or_insert(x);
+        }
+        for k in 1..3 {
+            let (a, b) = (root(&mut par, t[0]), root(&mut par, t[k]));
+            if a != b {
+                par.insert(a.max(b), a.min(b));
+            }
+        }
+    }
+    let mut groups: HashMap<u32, Vec<[Vec3; 3]>> = HashMap::new();
+    for &f in &lid_ids {
+        let r = root(&mut par, mesh.triangles[f][0]);
+        groups.entry(r).or_default().push(mesh.tri_pos(f));
+    }
+    let mut pockets: Vec<(u32, Vec<[Vec3; 3]>)> = groups.into_iter().collect();
+    pockets.sort_by_key(|p| p.0);
+    let pad = LID_COVER * tol;
+    let boxes: Vec<(Vec3, Vec3)> = pockets
+        .iter()
+        .map(|(_, lid)| {
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for t in lid {
+                for p in t {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k] - 10.0 * pad);
+                        hi[k] = hi[k].max(p[k] + 10.0 * pad);
+                    }
+                }
+            }
+            (lo, hi)
+        })
+        .collect();
+    let in_box = |i: usize, c: Vec3| (0..3).all(|k| c[k] >= boxes[i].0[k] && c[k] <= boxes[i].1[k]);
+    // Inverted area and area off the surface in the box of each pocket.
+    let score = |m: &Mesh| -> Vec<(f64, f64)> {
+        let per_face: Vec<(Vec<usize>, f64, f64)> = (0..m.triangles.len())
+            .into_par_iter()
+            .filter_map(|f| {
+                let p = m.tri_pos(f);
+                let c = scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
+                let hit: Vec<usize> = (0..boxes.len()).filter(|&i| in_box(i, c)).collect();
+                if hit.is_empty() {
+                    return None;
+                }
+                let n = unit_normal(&p);
+                let a = tri_area(p[0], p[1], p[2]);
+                // Bent: no input face near the centroid has about the same
+                // normal (an inverted lid, or a fill face across a curve).
+                let inv = n != [0.0; 3] && !input.any_within(c, tol, |t| dot(unit_normal(t), n) > BENT_COS);
+                let near = |i: usize| scale(add(scale(p[i], 4.0), add(p[(i + 1) % 3], p[(i + 2) % 3])), 1.0 / 6.0);
+                let off = !(input.within(c, tol) && (0..3).all(|i| input.within(near(i), tol)));
+                Some((hit, if inv { a } else { 0.0 }, if off { a } else { 0.0 }))
+            })
+            .collect();
+        let mut s = vec![(0.0, 0.0); boxes.len()];
+        for (hit, i, o) in per_face {
+            for b in hit {
+                s[b].0 += i;
+                s[b].1 += o;
+            }
+        }
+        s
+    };
+    // All pockets are cut out and filled together. A pocket whose box does
+    // not get better is left out, and the rest is done again (3 times at
+    // most). The result is used only when all used pockets get better, with
+    // not more open or non-manifold edges and no new crossing faces.
+    let s0 = score(mesh);
+    let d0 = mesh.defect_edges();
+    let mut active = vec![true; pockets.len()];
+    let mut result = None;
+    for _ in 0..3 {
+        let lids: Vec<[Vec3; 3]> =
+            pockets.iter().zip(&active).filter(|(_, &a)| a).flat_map(|((_, l), _)| l.iter().copied()).collect();
+        if lids.is_empty() {
+            break;
+        }
+        let lid_tree = crate::aabb::TriTree::new(lids);
+        let cut: Vec<bool> = (0..mesh.triangles.len())
+            .into_par_iter()
+            .map(|f| {
+                let p = mesh.tri_pos(f);
+                let c = scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
+                (0..boxes.len()).any(|i| active[i] && in_box(i, c)) && lid_tree.within(c, pad)
+            })
+            .collect();
+        let n = cut.iter().filter(|&&x| x).count();
+        let mut trial = mesh.clone();
+        let keep: Vec<bool> = cut.iter().map(|&x| !x).collect();
+        trial.retain_faces(&keep);
+        split_nonmanifold(&mut trial);
+        remove_flaps(&mut trial);
+        fill_holes_checked(&mut trial);
+        split_nonmanifold(&mut trial);
+        let s1 = score(&trial);
+        let mut bad = 0;
+        for i in 0..pockets.len() {
+            if active[i] && !(s1[i].0 < s0[i].0 && s1[i].1 <= s0[i].1) {
+                active[i] = false;
+                bad += 1;
+            }
+        }
+        if bad == 0 {
+            // The cut must not remove a body, and the volume must stay.
+            let shells_of = |m: &Mesh| components(m, &m.edge_faces()).len();
+            let (v0, v1) = (crate::signed_volume(mesh), crate::signed_volume(&trial));
+            let same_body = shells_of(&trial) == shells_of(mesh) && (v1 - v0).abs() <= LID_VOLUME * v0.abs();
+            if same_body && trial.defect_edges() <= d0 && new_crossings(mesh, &trial) == 0 {
+                result = Some((trial, n));
+            }
+            break;
+        }
+    }
+    let used = active.iter().filter(|&&a| a).count();
+    let total = result.as_ref().map_or(0, |r| r.1);
+    if std::env::var_os("MESHFIX_TIMING").is_some() {
+        eprintln!(
+            "winding lids: {} pockets, {} cut out and filled ({total} faces), inverted area before {a0:.4e}",
+            pockets.len(),
+            if result.is_some() { used } else { 0 }
+        );
+    }
+    if let Some((trial, _)) = result {
+        *mesh = trial;
+    }
+    total
 }
 
 /// One pass of merge_bodies_winding.
@@ -1013,8 +1230,19 @@ pub fn remove_shells_on_surface(mesh: &mut Mesh, tol: f64) -> usize {
     use rayon::prelude::*;
     let ef = mesh.edge_faces();
     let shells = components(mesh, &ef);
-    let small: Vec<bool> = shells.iter().map(|s| s.len() <= ON_SURFACE_MAX_FACES).collect();
-    if !small.iter().any(|&x| x) || small.iter().all(|&x| x) {
+    // The largest shell is never tested: it is the surface of the others.
+    let shell_area = |s: &[u32]| -> f64 {
+        s.iter()
+            .map(|&f| {
+                let [a, b, c] = mesh.tri_pos(f as usize);
+                tri_area(a, b, c)
+            })
+            .sum()
+    };
+    let largest = (0..shells.len()).max_by(|&i, &j| shell_area(&shells[i]).total_cmp(&shell_area(&shells[j])));
+    let small: Vec<bool> =
+        (0..shells.len()).map(|i| shells[i].len() <= ON_SURFACE_MAX_FACES && Some(i) != largest).collect();
+    if !small.iter().any(|&x| x) {
         return 0;
     }
     let big_faces: Vec<[Vec3; 3]> = shells
