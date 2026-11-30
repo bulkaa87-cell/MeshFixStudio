@@ -98,9 +98,10 @@ fn samples(p: &[Vec3; 3]) -> [Vec3; 7] {
     [c, near(0), near(1), near(2), mid(0), mid(1), mid(2)]
 }
 
-/// A new face may turn this much from the face it comes from (cos, about
-/// 25 deg). Larger turns of two neighbor faces made new folds on delta.
-const TURN_COS: f64 = 0.9;
+/// A new face may turn this much from the face it comes from (cos, 60 deg).
+/// A sliver off the surface turns much when its vertex goes onto the
+/// surface; folds are kept away by the caller (faces near sharp edges stay).
+const TURN_COS: f64 = 0.5;
 
 /// Smallest and largest angle of a triangle (degrees).
 pub fn angles(p: &[Vec3; 3]) -> (f64, f64) {
@@ -685,6 +686,12 @@ pub fn local_remesh(
     offset: f64,
 ) -> RemeshReport {
     use rayon::prelude::*;
+    let t0 = std::time::Instant::now();
+    let tm = |what: &str| {
+        if std::env::var_os("MESHFIX_TIMING").is_some() {
+            eprintln!("remesh time {what}: {:.2} s", t0.elapsed().as_secs_f64());
+        }
+    };
     let nv = mesh.vertices.len();
     let nf = mesh.triangles.len();
     let mut vf: Vec<Vec<u32>> = vec![Vec::new(); nv];
@@ -815,11 +822,18 @@ pub fn local_remesh(
             _ => {}
         }
     }
+    tm("setup");
     let target = target_lengths(mesh, &vf, changed, &in_reg);
+    tm("target");
     // Remesh each component alone, in parallel.
-    let outs: Vec<CompOut> = comps
+    // Large parts first, one part per task: the parts differ much in size.
+    let mut order: Vec<usize> = (0..comps.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(comps[i].len()));
+    let mut outs_ord: Vec<(usize, CompOut)> = order
         .par_iter()
-        .map(|faces| {
+        .with_max_len(1)
+        .map(|&ci| (ci, &comps[ci]))
+        .map(|(ci, faces)| (ci, {
             let mut g2l: HashMap<u32, u32> = HashMap::new();
             let mut l2g: Vec<u32> = Vec::new();
             let mut t: Vec<[u32; 3]> = Vec::with_capacity(faces.len());
@@ -898,8 +912,11 @@ pub fn local_remesh(
             let new_v = w.v[n..].to_vec();
             let tris: Vec<[u32; 3]> = w.t.iter().zip(&w.alive).filter(|(_, &a)| a).map(|(t, _)| *t).collect();
             CompOut { l2g, moved, new_v, tris, rep: w.rep }
-        })
+        }))
         .collect();
+    outs_ord.sort_by_key(|x| x.0);
+    let outs: Vec<CompOut> = outs_ord.into_iter().map(|x| x.1).collect();
+    tm("parts");
     // Put the components together. A component whose new faces cross other
     // faces is put back as it was (4 rounds at most).
     let old_keys: HashSet<[u64; 9]> = (0..nf).map(|f| crate::planar::face_key(mesh, f)).collect();
@@ -951,6 +968,7 @@ pub fn local_remesh(
         }
         result = assemble(&use_c);
     }
+    tm("assemble");
     let mut rep = RemeshReport { region_faces: in_reg.iter().filter(|&&r| r).count(), ..Default::default() };
     for (o, &u) in outs.iter().zip(&use_c) {
         if u {
