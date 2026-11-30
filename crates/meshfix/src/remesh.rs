@@ -73,6 +73,8 @@ struct Work<'a> {
     /// Edges between vertices of this part that faces outside it use: a
     /// flip or a collapse must not make them again.
     ext: HashSet<EdgeKey>,
+    /// Normals of the faces outside this part on its edges.
+    ext_normals: HashMap<EdgeKey, Vec<Vec3>>,
     target: Vec<f64>,
     input: &'a TriTree,
     tol: f64,
@@ -111,6 +113,10 @@ fn not_worse(new: &[[Vec3; 3]], old: &[[Vec3; 3]]) -> bool {
     let n = lo(new);
     n >= SMALL_DEG || n >= lo(old)
 }
+
+/// Two neighbor faces with normals farther apart than this (cos) are a fold
+/// (about 154 deg). A change may not make one (folds on delta).
+const FOLD_LIMIT: f64 = -0.9;
 
 /// Smallest and largest angle of a triangle (degrees).
 pub fn angles(p: &[Vec3; 3]) -> (f64, f64) {
@@ -198,6 +204,7 @@ impl<'a> Work<'a> {
         let mut new_min = 180.0f64;
         let mut new_faces = Vec::with_capacity(faces.len());
         let mut old_faces = Vec::with_capacity(faces.len());
+        let mut new_ids: Vec<([u32; 3], [Vec3; 3])> = Vec::with_capacity(faces.len());
         for &f in &faces {
             let t = self.t[f as usize];
             let old = self.pos(t);
@@ -209,9 +216,10 @@ impl<'a> Work<'a> {
             }
             new_min = new_min.min(angles(&p).0);
             new_faces.push((p, tri_normal(&old)));
+            new_ids.push((t, p));
             old_faces.push(old);
         }
-        if new_min < 0.5 * old_min || !self.fits(&new_faces, &old_faces) {
+        if new_min < 0.5 * old_min || self.folds(&new_ids, &faces) || !self.fits(&new_faces, &old_faces) {
             return false;
         }
         self.v[x as usize] = to;
@@ -224,6 +232,43 @@ impl<'a> Work<'a> {
     fn project(&self, p: Vec3, n: Vec3, l: f64) -> Vec3 {
         let r = (PROJECT_TOLS * self.tol).max(0.5 * l);
         self.input.closest_where(p, r * r, |t| dot(tri_normal(t), n) > 0.9).unwrap_or(p)
+    }
+
+    /// A new face (ids, positions; u32::MAX = a vertex that is not there yet)
+    /// folds onto a face across one of its edges that stays (not in
+    /// `replaced`): normals more than ~154 deg apart.
+    fn folds(&self, new: &[([u32; 3], [Vec3; 3])], replaced: &[u32]) -> bool {
+        let normals: Vec<Vec3> = new.iter().map(|(_, p)| tri_normal(p)).collect();
+        for (k, (t, _)) in new.iter().enumerate() {
+            let n = normals[k];
+            for i in 0..3 {
+                let (a, b) = (t[i], t[(i + 1) % 3]);
+                // Two new faces on one edge.
+                for (j, (u, _)) in new.iter().enumerate() {
+                    if j > k && u.contains(&a) && u.contains(&b) && dot(n, normals[j]) < FOLD_LIMIT {
+                        return true;
+                    }
+                }
+                if a == u32::MAX || b == u32::MAX {
+                    continue;
+                }
+                for g in self.edge_faces(a, b) {
+                    if replaced.contains(&g) {
+                        continue;
+                    }
+                    if dot(n, tri_normal(&self.pos(self.t[g as usize]))) < FOLD_LIMIT {
+                        return true;
+                    }
+                }
+                // A face outside this part on the edge.
+                if let Some(ms) = self.ext_normals.get(&ekey(a, b)) {
+                    if ms.iter().any(|&m| dot(n, m) < FOLD_LIMIT) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// The 7 sample points of the face are within `r` of the input.
@@ -321,7 +366,8 @@ impl<'a> Work<'a> {
         let cands = if on_line { vec![m0] } else { vec![self.project(m0, scale(add(n1, n2), 0.5), self.lt(a, b)), m0] };
         for m in cands {
             let new = [([pa, m, pc], n1), ([m, pb, pc], n1), ([pb, m, pd], n2), ([m, pa, pd], n2)];
-            if not_worse(&new.map(|x| x.0), &old) && self.fits(&new, &old) {
+            let ids = [([a, u32::MAX, c], new[0].0), ([u32::MAX, b, c], new[1].0), ([b, u32::MAX, d], new[2].0), ([u32::MAX, a, d], new[3].0)];
+            if not_worse(&new.map(|x| x.0), &old) && !self.folds(&ids, &[f1, f2]) && self.fits(&new, &old) {
                 at = Some(m);
                 break;
             }
@@ -415,6 +461,7 @@ impl<'a> Work<'a> {
         let faces: Vec<u32> =
             self.vf[b as usize].iter().copied().filter(|&f| self.alive[f as usize] && f != f1 && f != f2).collect();
         let mut new_faces = Vec::with_capacity(faces.len());
+        let mut new_ids: Vec<([u32; 3], [Vec3; 3])> = Vec::with_capacity(faces.len());
         for &f in &faces {
             let old = self.t[f as usize];
             let new = old.map(|x| if x == b { a } else { x });
@@ -424,10 +471,12 @@ impl<'a> Work<'a> {
                 }
             }
             new_faces.push((self.pos(new), tri_normal(&self.pos(old))));
+            new_ids.push((new, self.pos(new)));
         }
         let old: Vec<[Vec3; 3]> =
             self.vf[b as usize].iter().filter(|&&f| self.alive[f as usize]).map(|&f| self.pos(self.t[f as usize])).collect();
-        if !not_worse(&new_faces.iter().map(|x| x.0).collect::<Vec<_>>(), &old) || !self.fits(&new_faces, &old) {
+        let repl: Vec<u32> = self.vf[b as usize].iter().copied().filter(|&f| self.alive[f as usize]).collect();
+        if !not_worse(&new_faces.iter().map(|x| x.0).collect::<Vec<_>>(), &old) || self.folds(&new_ids, &repl) || !self.fits(&new_faces, &old) {
             return false;
         }
         // Apply.
@@ -504,7 +553,11 @@ impl<'a> Work<'a> {
                 new > old + 1.0 && self.valence(a) > 3 && self.valence(b) > 3
             }
         };
-        if !gain || (mode == 0 && !not_worse(&[q1, q2], &[p1, p2])) || !self.fits(&[(q1, avg), (q2, avg)], &[p1, p2]) {
+        if !gain
+            || (mode == 0 && !not_worse(&[q1, q2], &[p1, p2]))
+            || self.folds(&[([a, d, c], q1), ([d, b, c], q2)], &[f1, f2])
+            || !self.fits(&[(q1, avg), (q2, avg)], &[p1, p2])
+        {
             return false;
         }
         self.t[f1 as usize] = [a, d, c];
@@ -553,6 +606,7 @@ impl<'a> Work<'a> {
         let mut new_min = 180.0f64;
         let mut new_faces = Vec::with_capacity(faces.len());
         let mut old_faces = Vec::with_capacity(faces.len());
+        let mut new_ids: Vec<([u32; 3], [Vec3; 3])> = Vec::with_capacity(faces.len());
         for &f in &faces {
             let t = self.t[f as usize];
             let old = self.pos(t);
@@ -564,9 +618,10 @@ impl<'a> Work<'a> {
             }
             new_min = new_min.min(angles(&p).0);
             new_faces.push((p, tri_normal(&old)));
+            new_ids.push((t, p));
             old_faces.push(old);
         }
-        if new_min < old_min || !self.fits(&new_faces, &old_faces) {
+        if new_min < old_min || self.folds(&new_ids, &faces) || !self.fits(&new_faces, &old_faces) {
             return false;
         }
         self.v[x as usize] = to;
@@ -879,6 +934,7 @@ pub fn local_remesh(
             // Edges of faces outside this part between two of its vertices.
             let own: HashSet<u32> = faces.iter().copied().collect();
             let mut ext: HashSet<EdgeKey> = HashSet::new();
+            let mut ext_normals: HashMap<EdgeKey, Vec<Vec3>> = HashMap::new();
             for (&g, &l) in &g2l {
                 if !fixed[g as usize] {
                     continue;
@@ -891,6 +947,11 @@ pub fn local_remesh(
                         if let Some(&ly) = g2l.get(&y) {
                             if ly != l {
                                 ext.insert(ekey(l, ly));
+                                let nn = tri_normal(&mesh.tri_pos(f as usize));
+                                let e = ext_normals.entry(ekey(l, ly)).or_insert_with(Vec::new);
+                                if !e.contains(&nn) {
+                                    e.push(nn);
+                                }
                             }
                         }
                     }
@@ -908,6 +969,7 @@ pub fn local_remesh(
                 feature: lfeat,
                 locked: llock,
                 ext,
+                ext_normals,
                 target: l2g.iter().map(|&g| target[g as usize]).collect(),
                 input,
                 tol,

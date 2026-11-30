@@ -619,9 +619,9 @@ const REMESH_CELL: f64 = 0.1;
 /// faces as they are.
 const REMESH_SHEET_TOLS: f64 = 10.0;
 /// Faces near an edge sharper than this (cos of the angle between the two
-/// normals, 120 deg) stay: small turns of faces there made new folds on
-/// delta.
-const REMESH_FOLD_COS: f64 = -0.5;
+/// normals, about 154 deg) stay. The remesh itself does not make new folds
+/// (remesh.rs, FOLD_LIMIT).
+const REMESH_FOLD_COS: f64 = -0.9;
 
 /// Local isotropic remesh of the faces that the union and the fills made
 /// (remesh.rs, T53). The result is used only with the same bodies, the same
