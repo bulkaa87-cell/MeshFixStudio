@@ -710,9 +710,12 @@ impl<'a> Work<'a> {
                 if es.iter().rev().any(|&(_, a, b)| self.flip(a, b, 1)) {
                     continue;
                 }
-                let (_, a, b) = es[2];
-                if hi > LARGE_DEG {
-                    self.split(a, b);
+                // A large angle, or a small angle that a collapse or a flip
+                // did not remove (a fan face next to a fixed sharp edge):
+                // split a long edge. The new vertex inside the fan can then
+                // move, and the flips can take the fan apart.
+                if hi > LARGE_DEG || lo < SMALL_DEG {
+                    let _ = self.split(es[2].1, es[2].2) || self.split(es[1].1, es[1].2);
                 }
             }
             for x in self.region_vertices() {
