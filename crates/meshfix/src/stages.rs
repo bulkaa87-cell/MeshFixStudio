@@ -615,11 +615,11 @@ const REMESH_RINGS: usize = 2;
 const REMESH_CELL: f64 = 0.1;
 /// A second sheet of the input nearer than this many REMESH_TOL keeps the
 /// faces as they are.
-const REMESH_SHEET_TOLS: f64 = 10.0;
+const REMESH_SHEET_TOLS: f64 = 4.0;
 /// Faces near an edge sharper than this (cos of the angle between the two
 /// normals, 120 deg) stay. With 154 deg, delta got about 1 % more folded
 /// area (three runs; two runs without the remesh differ by 0.2 %).
-const REMESH_FOLD_COS: f64 = -0.5;
+const REMESH_FOLD_COS: f64 = -0.9;
 
 /// Local isotropic remesh of the faces that the repair made (remesh.rs,
 /// T53), after the 12 steps (lib.rs repair). The result is used only with the same bodies, the same
