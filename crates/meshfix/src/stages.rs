@@ -707,6 +707,34 @@ fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree,
             t0.elapsed().as_secs_f64()
         );
     }
+    if std::env::var_os("MESHFIX_TIMING").is_some() {
+        // Slivers (smallest angle below 5 deg) after the remesh: faces that
+        // it did not change (outside the region, forbidden, put back), and
+        // faces that it made.
+        let old: HashSet<[u64; 9]> = (0..before.triangles.len()).map(|f| crate::planar::face_key(&before, f)).collect();
+        let (mut kept, mut made, mut made_all) = (0, 0, 0);
+        let mut forb = 0;
+        let fkeys: HashSet<[u64; 9]> =
+            (0..before.triangles.len()).filter(|&f| forbid[f]).map(|f| crate::planar::face_key(&before, f)).collect();
+        for f in 0..m.triangles.len() {
+            let k = crate::planar::face_key(&m, f);
+            let small = crate::remesh::angles(&m.tri_pos(f)).0 < 5.0;
+            if old.contains(&k) {
+                if small && !keys.contains(&k) {
+                    kept += 1;
+                    if fkeys.contains(&k) {
+                        forb += 1;
+                    }
+                }
+            } else {
+                made_all += 1;
+                if small {
+                    made += 1;
+                }
+            }
+        }
+        eprintln!("winding local remesh slivers: kept changed faces {kept} (forbidden {forb}), made {made} of {made_all}");
+    }
     if let Some(p) = std::env::var_os("MESHFIX_DUMP_REMESH") {
         let _ = m.write_obj(std::path::Path::new(&p));
     }
