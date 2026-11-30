@@ -617,8 +617,8 @@ const REMESH_CELL: f64 = 0.1;
 /// faces as they are.
 const REMESH_SHEET_TOLS: f64 = 4.0;
 /// Faces near an edge sharper than this (cos of the angle between the two
-/// normals, 120 deg) stay. With 154 deg, delta got about 1 % more folded
-/// area (three runs; two runs without the remesh differ by 0.2 %).
+/// normals, about 154 deg) stay. 166 deg (with REMESH_SHEET_TOLS 2) gave
+/// delta 0.6 % more folded area; 154 deg and 4 gave 0.6 % less.
 const REMESH_FOLD_COS: f64 = -0.9;
 
 /// Local isotropic remesh of the faces that the repair made (remesh.rs,
