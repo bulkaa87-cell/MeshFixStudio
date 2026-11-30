@@ -618,6 +618,10 @@ const REMESH_CELL: f64 = 0.1;
 /// A second sheet of the input nearer than this many REMESH_TOL keeps the
 /// faces as they are.
 const REMESH_SHEET_TOLS: f64 = 10.0;
+/// Faces near an edge sharper than this (cos of the angle between the two
+/// normals, 120 deg) stay: small turns of faces there made new folds on
+/// delta.
+const REMESH_FOLD_COS: f64 = -0.5;
 
 /// Local isotropic remesh of the faces that the union and the fills made
 /// (remesh.rs, T53). The result is used only with the same bodies, the same
@@ -656,7 +660,7 @@ fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree,
             for i in 0..fs.len() {
                 for j in i + 1..fs.len() {
                     let (a, b) = (fs[i] as usize, fs[j] as usize);
-                    if dot(unit_normal(&before.tri_pos(a)), unit_normal(&before.tri_pos(b))) < -0.9 {
+                    if dot(unit_normal(&before.tri_pos(a)), unit_normal(&before.tri_pos(b))) < REMESH_FOLD_COS {
                         fold[a] = true;
                         fold[b] = true;
                     }

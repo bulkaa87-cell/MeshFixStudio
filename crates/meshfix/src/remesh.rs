@@ -98,6 +98,10 @@ fn samples(p: &[Vec3; 3]) -> [Vec3; 7] {
     [c, near(0), near(1), near(2), mid(0), mid(1), mid(2)]
 }
 
+/// A new face may turn this much from the face it comes from (cos, about
+/// 25 deg). Larger turns of two neighbor faces made new folds on delta.
+const TURN_COS: f64 = 0.9;
+
 /// Smallest and largest angle of a triangle (degrees).
 pub fn angles(p: &[Vec3; 3]) -> (f64, f64) {
     let mut lo = 180.0f64;
@@ -222,7 +226,7 @@ impl<'a> Work<'a> {
     /// within the tolerance of the input, or not farther than the old faces.
     fn fits(&self, new: &[([Vec3; 3], Vec3)], old: &[[Vec3; 3]]) -> bool {
         for (p, n) in new {
-            if tri_area(p[0], p[1], p[2]) <= 0.0 || dot(tri_normal(p), *n) <= 0.5 {
+            if tri_area(p[0], p[1], p[2]) <= 0.0 || dot(tri_normal(p), *n) <= TURN_COS {
                 return false;
             }
         }
