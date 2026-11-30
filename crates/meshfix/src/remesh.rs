@@ -103,6 +103,15 @@ fn samples(p: &[Vec3; 3]) -> [Vec3; 7] {
 /// surface; folds are kept away by the caller (faces near sharp edges stay).
 const TURN_COS: f64 = 0.5;
 
+/// The smallest angle of the new faces is not below the smallest angle of
+/// the old faces, or it is at least SMALL_DEG: a change does not make a
+/// sliver that was not there.
+fn not_worse(new: &[[Vec3; 3]], old: &[[Vec3; 3]]) -> bool {
+    let lo = |fs: &[[Vec3; 3]]| fs.iter().map(|p| angles(p).0).fold(180.0, f64::min);
+    let n = lo(new);
+    n >= SMALL_DEG || n >= lo(old)
+}
+
 /// Smallest and largest angle of a triangle (degrees).
 pub fn angles(p: &[Vec3; 3]) -> (f64, f64) {
     let mut lo = 180.0f64;
@@ -312,7 +321,7 @@ impl<'a> Work<'a> {
         let cands = if on_line { vec![m0] } else { vec![self.project(m0, scale(add(n1, n2), 0.5), self.lt(a, b)), m0] };
         for m in cands {
             let new = [([pa, m, pc], n1), ([m, pb, pc], n1), ([pb, m, pd], n2), ([m, pa, pd], n2)];
-            if self.fits(&new, &old) {
+            if not_worse(&new.map(|x| x.0), &old) && self.fits(&new, &old) {
                 at = Some(m);
                 break;
             }
@@ -418,7 +427,7 @@ impl<'a> Work<'a> {
         }
         let old: Vec<[Vec3; 3]> =
             self.vf[b as usize].iter().filter(|&&f| self.alive[f as usize]).map(|&f| self.pos(self.t[f as usize])).collect();
-        if !self.fits(&new_faces, &old) {
+        if !not_worse(&new_faces.iter().map(|x| x.0).collect::<Vec<_>>(), &old) || !self.fits(&new_faces, &old) {
             return false;
         }
         // Apply.
@@ -495,7 +504,7 @@ impl<'a> Work<'a> {
                 new > old + 1.0 && self.valence(a) > 3 && self.valence(b) > 3
             }
         };
-        if !gain || !self.fits(&[(q1, avg), (q2, avg)], &[p1, p2]) {
+        if !gain || (mode == 0 && !not_worse(&[q1, q2], &[p1, p2])) || !self.fits(&[(q1, avg), (q2, avg)], &[p1, p2]) {
             return false;
         }
         self.t[f1 as usize] = [a, d, c];
