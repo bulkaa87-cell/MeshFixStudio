@@ -577,7 +577,6 @@ pub fn merge_bodies_winding(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeR
     let (boxes, area1) = off_surface_faces(mesh, &tree, OFF_SURFACE_TOL * diag);
     if boxes.is_empty() {
         remove_folded_lids(mesh, &tree, OFF_SURFACE_TOL * diag);
-        local_remesh_step(mesh, &input, &tree, diag);
         return first;
     }
     let pad = OFF_ZONE_PAD * diag;
@@ -602,7 +601,6 @@ pub fn merge_bodies_winding(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeR
         first
     };
     remove_folded_lids(mesh, &tree, OFF_SURFACE_TOL * diag);
-    local_remesh_step(mesh, &input, &tree, diag);
     rep
 }
 
@@ -619,15 +617,15 @@ const REMESH_CELL: f64 = 0.1;
 /// faces as they are.
 const REMESH_SHEET_TOLS: f64 = 10.0;
 /// Faces near an edge sharper than this (cos of the angle between the two
-/// normals, about 154 deg) stay. The remesh itself does not make new folds
-/// (remesh.rs, FOLD_LIMIT).
-const REMESH_FOLD_COS: f64 = -0.9;
+/// normals, 120 deg) stay. With 154 deg, delta got about 1 % more folded
+/// area (three runs; two runs without the remesh differ by 0.2 %).
+const REMESH_FOLD_COS: f64 = -0.5;
 
-/// Local isotropic remesh of the faces that the union and the fills made
-/// (remesh.rs, T53). The result is used only with the same bodies, the same
+/// Local isotropic remesh of the faces that the repair made (remesh.rs,
+/// T53), after the 12 steps (lib.rs repair). The result is used only with the same bodies, the same
 /// volume, not more open or non-manifold edges, and no new crossing faces.
 /// Off by default while it is tested: MESHFIX_LOCAL_REMESH=1 turns it on.
-fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree, diag: f64) {
+pub(crate) fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree, diag: f64) {
     if std::env::var_os("MESHFIX_LOCAL_REMESH").is_none() || mesh.triangles.is_empty() {
         return;
     }

@@ -441,6 +441,18 @@ pub fn repair(
             pipeline(mesh, &o2, &mut progress)
         }
     };
+    // The optional local remesh of the changed faces, after the 12 steps
+    // (T53): the steps after merge_bodies do not see its faces.
+    if forced == Method::Pipeline
+        && opts.stop_after.is_none()
+        && !mesh.triangles.is_empty()
+        && std::env::var_os("MESHFIX_LOCAL_REMESH").is_some()
+    {
+        if let Some((lo, hi)) = input_norm.bbox() {
+            let tree = aabb::TriTree::from_mesh(&input_norm);
+            stages::local_remesh_step(mesh, &input_norm, &tree, dist(lo, hi));
+        }
+    }
     let mut fallback = None;
     let mut wrap_rep = None;
     let mut vol_rep = None;
