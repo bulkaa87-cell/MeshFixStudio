@@ -3,6 +3,18 @@ VTK): open a mesh, see its problems in 3D, repair it, and export it.
 
 The program does not need Python.
 
+## What is new in 0.4.9
+
+- The meshfix repair removes thin closed shells that lie on the surface of
+  a larger body. Where two bodies have the same curved face, the union
+  could keep such a shell, and it showed as a patch on the skin.
+- The meshfix repair removes lids that face into the body. Where the union
+  keeps two sheets on top of each other, the hole fill could close the gap
+  between them with such a lid, and it showed as a dark patch. The repair
+  cuts out the lid and fills the hole again.
+- New, optional: a local remesh of the faces that the repair made. It makes
+  their triangles more regular and keeps them on the surface. It is off by
+  default. To try it, set the environment variable MESHFIX_LOCAL_REMESH=1.
 ## What is new in 0.4.8
 
 - The meshfix repair no longer makes a fan of long, flat triangles where
