@@ -1557,6 +1557,12 @@ class Plotter:
         self.actors: dict[str, Actor] = {}
         self._axes = False
         self._bg = ((0.227, 0.255, 0.286), (0.133, 0.149, 0.169))
+        # The screen-space shade (set_effects): (ambient occlusion, cavity,
+        # reach), whether the renderer can draw it, and who to tell when a
+        # new renderer cannot (on_effects(bool)).
+        self._fx = (0.0, 0.0, 0.0)
+        self._fx_ok = True
+        self.on_effects = None
         self._size_override = None
         self.interactor = GpuWidget(self, parent)
         self.app_window = self.interactor
@@ -1638,6 +1644,11 @@ class Plotter:
             fld = _field(a.mesh, st["scalars"], st.get("preference", "point"))
             if fld is not None and a._values is not None and len(a._values) == len(fld[0]):
                 fld = (a._values, fld[1])
+        # The screen-space shade (set_effects): opaque surfaces only. An old
+        # foamview.pyd does not know the argument.
+        fx = ({"effects": True} if st.get("effects") and a.kind == "surface"
+              and alpha >= 0.999 and not st.get("depth_only")
+              and hasattr(g, "set_effects") else {})
         # The shade (a point array of factors of the colour: ambient
         # occlusion, cavity) needs the field path: a layer of one colour
         # becomes a field of one value. An old foamview.pyd has no shade.
@@ -1667,7 +1678,7 @@ class Plotter:
                     normals = None
                     if not cells and lighting and st.get("smooth"):
                         normals = _point_normals(pts, tris)
-                    extra = {} if shade is None else {"shade": shade}
+                    extra = dict(fx) if shade is None else dict(fx, shade=shade)
                     g.set_scalar_triangles(
                         a.name, pts, tris, np.ascontiguousarray(v, np.float32), st["lut"],
                         tuple(map(float, st["clim"])), cell=cells, normals=normals,
@@ -1678,7 +1689,7 @@ class Plotter:
                     a._field = {"where": fld[1], "cid": cid}
                 else:
                     g.set_triangles(a.name, tri[0], tri[1], col, mode=mode, lighting=lighting,
-                                    specular=float(st.get("specular", 0.0)))
+                                    specular=float(st.get("specular", 0.0)), **fx)
                 if st.get("show_edges"):
                     seg = _segments(a.mesh, wireframe=True)
                     if seg is not None:
@@ -1760,7 +1771,45 @@ class Plotter:
         g.set_scalar_triangles(bar.parts[0], pts, quad, vals, st["lut"], (lo, hi),
                                lighting=False, screen=True)
 
+    # --- the screen-space shade ---------------------------------------------
+    def set_effects(self, ao=0.0, cavity=0.0, radius=0.0) -> bool:
+        """Ambient occlusion and cavity for each pixel of the surfaces that
+        have effects (add_mesh(effects=True)): 0..1 each, 0 = off. radius:
+        the reach of the occlusion in world units. False: this renderer cannot
+        draw it (an old foamview.pyd, an adapter without the textures, no
+        renderer yet). Then use the shade of the vertices (add_mesh(shade=))."""
+        self._fx = (max(0.0, min(1.0, float(ao))), max(0.0, min(1.0, float(cavity))),
+                    max(0.0, float(radius)))
+        g = self.gpu
+        if g is None:
+            # No renderer yet: yes when the module can do it. upload_all
+            # asks the renderer and calls on_effects(False) when it cannot.
+            kind = getattr(_fv, "CpuRenderer" if self.level.level == "cpu" else "Renderer", None)
+            self._fx_ok = hasattr(kind, "set_effects")
+        else:
+            self._fx_ok = bool(hasattr(g, "set_effects") and g.set_effects(*self._fx))
+        self._dirty()
+        return self._fx_ok
+
+    @property
+    def effects_ok(self) -> bool:
+        """The last set_effects worked on the renderer of now."""
+        return self._fx_ok
+
+    def _apply_effects(self):
+        """set_effects on a new renderer (upload_all). When it cannot draw
+        what the old one did, on_effects(False) tells the application."""
+        if self._fx[0] <= 0.0 and self._fx[1] <= 0.0:
+            return
+        g = self.gpu
+        ok = bool(g is not None and hasattr(g, "set_effects") and g.set_effects(*self._fx))
+        if ok != self._fx_ok:
+            self._fx_ok = ok
+            if self.on_effects is not None:
+                self.on_effects(ok)
+
     def upload_all(self):
+        self._apply_effects()
         for a in self.actors.values():
             if a.kind == "group":
                 for sub in a.children:
@@ -1790,19 +1839,20 @@ class Plotter:
                  show_scalar_bar=True, scalar_bar_args=None, render=True, clim=None,
                  n_colors=256, preference="point", nan_color=None, edge_color=None,
                  flip_scalars=False, overlay=False, xray=False, depth_only=False,
-                 shade=None, **_ignored):
-        """pyvista's add_mesh, and four keys of foamview only:
+                 shade=None, effects=False, **_ignored):
+        """pyvista's add_mesh, and five keys of foamview only:
         overlay — lines on a surface (depth bias, no flicker); xray — lines
         without the depth test (they show through the surfaces); depth_only —
         a surface without colour that hides the lines behind it; shade — the
-        name of a point array: a factor of the colour of each vertex."""
+        name of a point array: a factor of the colour of each vertex;
+        effects — an opaque surface gets the screen-space shade (set_effects)."""
         name = name or f"actor{len(self.actors)}"
         m = _as_polydata(mesh)
         st = dict(color=color or "#b9c4cf", opacity=opacity, specular=specular,
                   lighting=lighting, smooth=bool(smooth_shading),
                   show_edges=bool(show_edges), edge_color=edge_color or "#000000",
                   overlay=bool(overlay), xray=bool(xray), depth_only=bool(depth_only),
-                  shade=shade)
+                  shade=shade, effects=bool(effects))
         if point_size is not None and not _has_faces(m) and not m.n_lines:
             kind = "points"
             st["point_size"] = point_size

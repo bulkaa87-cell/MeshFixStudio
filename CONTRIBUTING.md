@@ -101,6 +101,11 @@ Run these before a pull request:
     python tests/test_app.py
     cargo test --release -p meshfix --no-default-features
 
+After a change to foamview, also run `cargo test --release -p foamview`
+(on Windows: the test binary needs `python3.dll`). It compiles the shaders
+for each backend (GLSL, MSL, HLSL, SPIR-V) and tests the CPU renderer and
+the screen-space shade (`fx.rs`).
+
 After a change to the packaging, build the program and run
 `tests/test_built_app.py` on it. A test must not change the settings of
 the person: the tests import `tests/_isolate.py` first.

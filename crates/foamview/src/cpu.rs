@@ -22,7 +22,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
-use crate::{SHADOW, TRIAD_PX};
+use crate::{fx, SHADOW, TRIAD_PX};
 
 const SUB: f64 = 256.0; // fixed point: 1/256 px
 const GUARD: f32 = 4.0; // x, y are clipped to ±GUARD·w (a guard band)
@@ -209,6 +209,8 @@ struct Layer {
     width: f32,
     // Layers with a field: the light on a face seen edge-on (0 = 0.18).
     ambient: f32,
+    // The screen-space shade (set_effects, fx.rs) darkens or lightens it.
+    effects: bool,
     visible: bool,
     order: u64,
 }
@@ -290,8 +292,10 @@ struct SQuad<'a> {
 }
 
 enum Item<'a> {
+    // fx: the screen-space shade (one (occlusion, cavity) per pixel of the
+    // 1× frame) and the amounts of set_effects, for a layer with effects.
     Tris { tris: Vec<STri>, pass: Pass, color: [f32; 4], lighting: bool, spec: f32,
-           amb: f32, persp: bool, lut: Option<&'a Lut> },
+           amb: f32, persp: bool, lut: Option<&'a Lut>, fx: Option<(&'a [[f32; 2]], [f32; 2])> },
     Segs { segs: Vec<SSeg>, color: [f32; 4], lut: Option<&'a Lut>, xray: bool },
     Glyphs { quads: Vec<SQuad<'a>>, color: [f32; 4], clip: (i32, i32, i32, i32) },
 }
@@ -547,7 +551,7 @@ fn draw_item(item: &Item, col: &mut [[f32; 3]], dep: &mut [f32], fw: usize, y0: 
     // The centre of the pixel that frame sample k (x or y) belongs to.
     let centre = |k: i32| ((k / ss) * ss) as f32 + 0.5 * ss as f32;
     match item {
-        Item::Tris { tris, pass, color, lighting, spec, amb, persp, lut } => {
+        Item::Tris { tris, pass, color, lighting, spec, amb, persp, lut, fx } => {
             let blend = *pass != Pass::Opaque;
             let write = *pass != Pass::Transparent;
             let paint = *pass != Pass::Depth;
@@ -601,6 +605,15 @@ fn draw_item(item: &Item, col: &mut [[f32; 3]], dep: &mut [f32], fw: usize, y0: 
                                 [c[0] * kv, c[1] * kv, c[2] * kv, color[3]]
                             }
                             None => *color,
+                        };
+                        let base = match fx {
+                            Some((img, amount)) => {
+                                let pw = fw / ss as usize;
+                                let k = fx::factor(img[(py / ss) as usize * pw + (px / ss) as usize],
+                                                   *amount);
+                                [base[0] * k, base[1] * k, base[2] * k, base[3]]
+                            }
+                            None => base,
                         };
                         if paint {
                             let c = shade(base, *lighting, *spec, *amb, t.n, vp, *persp);
@@ -705,6 +718,8 @@ pub struct CpuRenderer {
     triad: Vec<TriadAxis>,
     bg: ([f32; 4], [f32; 4]),
     counter: u64,
+    // set_effects: ambient occlusion amount, cavity amount, reach.
+    fx: [f32; 3],
 }
 
 impl CpuRenderer {
@@ -794,8 +809,91 @@ impl CpuRenderer {
         let visible = self.layers.get(name).map_or(true, |l| l.visible);
         self.counter += 1;
         self.layers.insert(name.to_string(), Layer { geom, pass, lut: None, color, lighting,
-                                                     specular, width, ambient: 0.0, visible,
+                                                     specular, width, ambient: 0.0,
+                                                     effects: false, visible,
                                                      order: self.counter });
+    }
+
+    /// The geometry pass of the screen-space shade (fx.rs): the layers with
+    /// effects, one sample at the centre of each pixel of the 1× frame (as
+    /// the GPU does it).
+    fn gbuf(&self, vp: &M4, view: &M4, persp: bool) -> fx::GBuf {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let one = View { vp: *vp, view: *view, ox: 0.0, oy: 0.0, vw: w as f32, vh: h as f32,
+                         ss: 1.0 };
+        let clip = one.rect();
+        let mut tris: Vec<STri> = Vec::new();
+        for l in self.layers.values()
+            .filter(|l| l.visible && l.effects && l.pass == Pass::Opaque) {
+            let (pts, idx) = match &l.geom {
+                Geom::Tri { pts, idx } => (pts, idx),
+                Geom::FieldTri { pts, idx, screen: false, .. } => (pts, idx),
+                _ => continue,
+            };
+            let part: Vec<STri> = idx.par_iter()
+                .fold(Vec::new, |mut acc, t| {
+                    let p = [pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize]];
+                    setup_tri(&one, p, [0.0; 3], [1.0; 3], false, false, clip, &mut acc);
+                    acc
+                })
+                .reduce(Vec::new, |mut a, mut b| { a.append(&mut b); a });
+            tris.extend(part);
+        }
+        let mut gb = fx::GBuf { w, h, depth: vec![1.0; w * h], norm: vec![[0.0; 3]; w * h],
+                                on: vec![false; w * h] };
+        let threads = rayon::current_num_threads().max(1);
+        let band = h.div_ceil(threads * 4).max(8);
+        gb.depth.par_chunks_mut(w * band)
+            .zip(gb.norm.par_chunks_mut(w * band))
+            .zip(gb.on.par_chunks_mut(w * band))
+            .enumerate()
+            .for_each(|(bi, ((dep, nrm), on))| {
+                let y0 = (bi * band) as i32;
+                let y1 = y0 + (dep.len() / w) as i32;
+                for t in &tris {
+                    let (ya, yb) = (t.bx.2.max(y0), t.bx.3.min(y1));
+                    if ya >= yb {
+                        continue;
+                    }
+                    let af = t.area as f64;
+                    for py in ya..yb {
+                        let syp = py as i64 * SUB as i64 + SUB as i64 / 2;
+                        let row = (py - y0) as usize * w;
+                        for px in t.bx.0..t.bx.1 {
+                            let sxp = px as i64 * SUB as i64 + SUB as i64 / 2;
+                            let e0 = edge(t.x[1], t.y[1], t.x[2], t.y[2], sxp, syp);
+                            let e1 = edge(t.x[2], t.y[2], t.x[0], t.y[0], sxp, syp);
+                            let e2 = edge(t.x[0], t.y[0], t.x[1], t.y[1], sxp, syp);
+                            let ok = |e: i64, tl: bool| e > 0 || (e == 0 && tl);
+                            if !(ok(e0, t.tl[0]) && ok(e1, t.tl[1]) && ok(e2, t.tl[2])) {
+                                continue;
+                            }
+                            let b = [(e0 as f64 / af) as f32, (e1 as f64 / af) as f32,
+                                     (e2 as f64 / af) as f32];
+                            let z = b[0] * t.z[0] + b[1] * t.z[1] + b[2] * t.z[2];
+                            let i = row + px as usize;
+                            if !(z < dep[i]) {
+                                continue;
+                            }
+                            // The normal turned to the camera, as fs_gbuf.
+                            let q = b[0] * t.iw[0] + b[1] * t.iw[1] + b[2] * t.iw[2];
+                            let mut vp = [0.0f32; 3];
+                            for (k, o) in vp.iter_mut().enumerate() {
+                                *o = (b[0] * t.vpw[0][k] + b[1] * t.vpw[1][k]
+                                      + b[2] * t.vpw[2][k]) / q;
+                            }
+                            let to_eye = if persp { [-vp[0], -vp[1], -vp[2]] }
+                                         else { [0.0, 0.0, 1.0] };
+                            let n = if dot3(t.n, to_eye) < 0.0 { [-t.n[0], -t.n[1], -t.n[2]] }
+                                    else { t.n };
+                            dep[i] = z;
+                            nrm[i] = n;
+                            on[i] = true;
+                        }
+                    }
+                }
+            });
+        gb
     }
 
     fn quads<'a>(&'a self, view: &View, glyphs: &[CGlyph]) -> Vec<SQuad<'a>> {
@@ -829,6 +927,24 @@ impl CpuRenderer {
         let full = main.rect();
         let mut order: Vec<&Layer> = self.layers.values().filter(|l| l.visible).collect();
         order.sort_by_key(|l| l.order);
+        // The screen-space shade (fx.rs) of the layers with effects.
+        let amount = [self.fx[0], self.fx[1]];
+        let fx_on = (amount[0] > 0.0 || amount[1] > 0.0)
+            && order.iter().any(|l| l.effects && l.pass == Pass::Opaque);
+        let shade_img: Option<Vec<[f32; 2]>> = if fx_on {
+            fx::projection(view_proj, view).map(|(p, ip)| {
+                let gb = self.gbuf(&main.vp, &main.view, perspective);
+                fx::shade(&gb, &p, &ip, fx::Fx { ao: self.fx[0], cavity: self.fx[1],
+                                                reach: self.fx[2], scale: self.scale })
+            })
+        } else {
+            None
+        };
+        let fx_of = |l: &Layer| if l.effects && l.pass == Pass::Opaque {
+            shade_img.as_deref().map(|img| (img, amount))
+        } else {
+            None
+        };
         let mut items: Vec<Item> = Vec::new();
         for pass in [Pass::Opaque, Pass::Depth, Pass::Overlay, Pass::LineXray, Pass::Line,
                      Pass::LineOverlay, Pass::Transparent, Pass::Text] {
@@ -846,7 +962,7 @@ impl CpuRenderer {
                             .reduce(Vec::new, |mut a, mut b| { a.append(&mut b); a });
                         items.push(Item::Tris { tris, pass, color: l.color, lighting: l.lighting,
                                                 spec: l.specular, amb: 0.0, persp: perspective,
-                                                lut: None });
+                                                lut: None, fx: fx_of(l) });
                     }
                     Geom::FieldTri { pts, idx, vals, cell, screen, shade } => {
                         let overlay = pass == Pass::Overlay;
@@ -867,7 +983,8 @@ impl CpuRenderer {
                             .reduce(Vec::new, |mut a, mut b| { a.append(&mut b); a });
                         items.push(Item::Tris { tris, pass, color: l.color, lighting: l.lighting,
                                                 spec: l.specular, amb: l.ambient,
-                                                persp: perspective, lut: l.lut.as_ref() });
+                                                persp: perspective, lut: l.lut.as_ref(),
+                                                fx: fx_of(l) });
                     }
                     Geom::Seg(segs) => {
                         let w = l.width * ss as f32;
@@ -975,9 +1092,19 @@ impl CpuRenderer {
             samples: if samples > 1 { 4 } else { 1 },
             layers: HashMap::new(), font, glyphs: HashMap::new(), triad: Vec::new(),
             bg: ([0.23, 0.25, 0.29, 1.0], [0.13, 0.15, 0.17, 1.0]), counter: 0,
+            fx: [0.0; 3],
         };
         r.build_triad();
         Ok(r)
+    }
+
+    /// The same as Renderer.set_effects. Always True: the CPU can do it.
+    #[pyo3(signature = (ao=0.0, cavity=0.0, radius=0.0))]
+    fn set_effects(&mut self, ao: f32, cavity: f32, radius: f32) -> bool {
+        let amount = |x: f32| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
+        self.fx = [amount(ao), amount(cavity),
+                   if radius.is_finite() && radius > 0.0 { radius } else { 0.0 }];
+        true
     }
 
     #[getter]
@@ -1021,11 +1148,12 @@ impl CpuRenderer {
         self.bg = ([top.0, top.1, top.2, 1.0], [bottom.0, bottom.1, bottom.2, 1.0]);
     }
 
-    #[pyo3(signature = (name, points, tris, color, mode="opaque", lighting=true, specular=0.3))]
+    #[pyo3(signature = (name, points, tris, color, mode="opaque", lighting=true, specular=0.3,
+                        effects=false))]
     #[allow(clippy::too_many_arguments)]
     fn set_triangles(&mut self, name: &str, points: PyReadonlyArray2<'_, f32>,
                      tris: PyReadonlyArray2<'_, u32>, color: (f32, f32, f32, f32), mode: &str,
-                     lighting: bool, specular: f32) -> PyResult<()> {
+                     lighting: bool, specular: f32, effects: bool) -> PyResult<()> {
         let p = points.as_array();
         let t = tris.as_array();
         if p.ncols() != 3 || t.ncols() != 3 {
@@ -1049,6 +1177,9 @@ impl CpuRenderer {
         };
         self.put_layer(name, Geom::Tri { pts, idx }, pass,
                        [color.0, color.1, color.2, color.3], lighting, specular, 0.0);
+        if let Some(layer) = self.layers.get_mut(name) {
+            layer.effects = effects;
+        }
         Ok(())
     }
 
@@ -1110,7 +1241,8 @@ impl CpuRenderer {
     /// the CPU always shades flat.
     #[pyo3(signature = (name, points, tris, scalars, lut, clim, cell=false, normals=None,
                         opacity=1.0, nan_color=(0.66, 0.66, 0.66, 1.0), mode="opaque",
-                        lighting=true, specular=0.0, screen=false, ambient=0.0, shade=None))]
+                        lighting=true, specular=0.0, screen=false, ambient=0.0, shade=None,
+                        effects=false))]
     #[allow(clippy::too_many_arguments, unused_variables)]
     fn set_scalar_triangles(&mut self, name: &str, points: PyReadonlyArray2<'_, f32>,
                             tris: PyReadonlyArray2<'_, u32>, scalars: PyReadonlyArray1<'_, f32>,
@@ -1118,7 +1250,8 @@ impl CpuRenderer {
                             normals: Option<PyReadonlyArray2<'_, f32>>, opacity: f32,
                             nan_color: (f32, f32, f32, f32), mode: &str, lighting: bool,
                             specular: f32, screen: bool, ambient: f32,
-                            shade: Option<PyReadonlyArray1<'_, f32>>) -> PyResult<()> {
+                            shade: Option<PyReadonlyArray1<'_, f32>>,
+                            effects: bool) -> PyResult<()> {
         let p = points.as_array();
         let t = tris.as_array();
         if p.ncols() != 3 || t.ncols() != 3 {
@@ -1155,6 +1288,7 @@ impl CpuRenderer {
         if let Some(layer) = self.layers.get_mut(name) {
             layer.lut = Some(l);
             layer.ambient = ambient.clamp(0.0, 1.0);
+            layer.effects = effects && !screen;
         }
         Ok(())
     }

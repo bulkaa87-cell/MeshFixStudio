@@ -27,6 +27,7 @@ use wgpu::util::DeviceExt;
 
 mod ao;
 mod cpu;
+mod fx;
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const ATLAS: u32 = 1024;
@@ -48,6 +49,11 @@ struct Globals {
     viewport: [f32; 4],
     bg_top: [f32; 4],
     bg_bottom: [f32; 4],
+    // The screen-space shade (fx.wgsl): the projection, its inverse, and
+    // (ambient occlusion amount, cavity amount, reach, pixel scale).
+    proj: [[f32; 4]; 4],
+    inv_proj: [[f32; 4]; 4],
+    fx: [f32; 4],
 }
 
 #[repr(C)]
@@ -60,7 +66,8 @@ struct LayerU {
     scal: [f32; 4],
     nan: [f32; 4],
     // x: 1 = the vertices have a shade (location 3): a factor of the colour
-    // (ambient occlusion, cavity).
+    // (ambient occlusion, cavity). y: 1 = the layer has the screen-space
+    // shade (set_effects, fx.wgsl).
     extra: [f32; 4],
     lut: [[f32; 4]; LUT_N],
 }
@@ -173,7 +180,11 @@ struct GlyphInfo {
 
 struct Atlas {
     tex: wgpu::Texture,
+    // Group 2 of the frame: the atlas, its sampler and a white 1 × 1
+    // texture in the place of the screen-space shade (fx_tex).
     bind: wgpu::BindGroup,
+    view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
     x: u32,
     y: u32,
     row_h: u32,
@@ -197,6 +208,139 @@ struct Pipelines {
     s_line_overlay: wgpu::RenderPipeline,
     s_line_xray: wgpu::RenderPipeline,
     s_depth: wgpu::RenderPipeline,
+}
+
+/// The pipelines of the screen-space shade (fx.wgsl), made at the first
+/// set_effects that turns it on.
+struct FxPipes {
+    // Group 1 of fx.wgsl: the depth, the normals, the raw result.
+    layout: wgpu::BindGroupLayout,
+    // The geometry pass: layers of one colour, layers with a field.
+    gbuf: wgpu::RenderPipeline,
+    gbuf_s: wgpu::RenderPipeline,
+    effects: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
+}
+
+/// The textures of the screen-space shade, of the size of the frame (one
+/// sample per pixel).
+struct FxTargets {
+    w: u32,
+    h: u32,
+    norm: wgpu::TextureView,
+    // The depth values (fx.wgsl reads them) and the depth test of the pass.
+    zbuf: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    raw: wgpu::TextureView,
+    fin: wgpu::TextureView,
+    // fs_effects reads the depth and the normals (and `fin` in the place of
+    // g_raw, not used: `raw` is its target); fs_blur reads `raw`.
+    bind_effects: wgpu::BindGroup,
+    bind_blur: wgpu::BindGroup,
+    // Group 2 of the frame with `fin` as fx_tex.
+    atlas: wgpu::BindGroup,
+}
+
+/// The vertex buffers of plain triangles (vs_surface).
+fn pos_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
+    [Some(wgpu::VertexBufferLayout {
+        array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+    })]
+}
+
+/// The vertex buffers of triangles with a field (vs_scalar).
+fn scalar_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 4] {
+    [
+        Some(wgpu::VertexBufferLayout {
+            array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+        }),
+        Some(wgpu::VertexBufferLayout {
+            array_stride: 4, step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![1 => Float32],
+        }),
+        Some(wgpu::VertexBufferLayout {
+            array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![2 => Float32x3],
+        }),
+        // The shade (extra.x = 1); else the scalars again, not used.
+        Some(wgpu::VertexBufferLayout {
+            array_stride: 4, step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![3 => Float32],
+        }),
+    ]
+}
+
+/// A pass over the whole frame (fx.wgsl, vs_full): no depth, one sample.
+fn screen_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
+                   module: &wgpu::ShaderModule, fs: &str,
+                   format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(fs),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module, entry_point: Some("vs_full"), compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+        fragment: Some(wgpu::FragmentState {
+            module, entry_point: Some(fs), compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format, blend: None, write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// The format of the normals, of the depth values and of the results of
+/// the screen-space shade. The depth is in a colour target of 8-bit
+/// channels (pack_depth in shaders.wgsl): GL cannot read a depth texture in
+/// a shader, and a float target is optional (llvmpipe GL has none).
+const FX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// The geometry pass of the screen-space shade: normals and depth values
+/// (two colour targets), one sample, its own depth test.
+fn gbuf_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
+                 module: &wgpu::ShaderModule, vs: &str, fs: &str,
+                 buffers: &[Option<wgpu::VertexBufferLayout>]) -> wgpu::RenderPipeline {
+    let target = |format| Some(wgpu::ColorTargetState {
+        format, blend: None, write_mask: wgpu::ColorWrites::ALL,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(fs),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module, entry_point: Some(vs), compilation_options: Default::default(), buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+        fragment: Some(wgpu::FragmentState {
+            module, entry_point: Some(fs), compilation_options: Default::default(),
+            targets: &[target(FX_FORMAT), target(FX_FORMAT)],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 struct Targets {
@@ -269,6 +413,16 @@ pub struct Renderer {
     triad: Vec<Layer>,
     // Bound at group 1 for the background (its pipeline layout has the slot).
     default_bind: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    // For the pipelines of the screen-space shade (made later).
+    module: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    globals_layout: wgpu::BindGroupLayout,
+    atlas_layout: wgpu::BindGroupLayout,
+    // set_effects: ambient occlusion amount, cavity amount, reach. The
+    // pipelines: None = not made yet, Err = this adapter cannot.
+    fx: [f32; 3],
+    fx_pipes: Option<Result<FxPipes, String>>,
+    fx_targets: Option<FxTargets>,
     atlas: Atlas,
     font: Option<fontdue::Font>,
     bg: ([f32; 4], [f32; 4]),
@@ -528,12 +682,28 @@ impl Renderer {
     fn draw(&mut self, view_proj: &[f32], view: &[f32], perspective: bool,
             triad: Option<&[f32]>, to_surface: bool) -> PyResult<()> {
         self.check()?;
+        // The screen-space shade: when set_effects asked for it, this
+        // adapter can draw it, and a visible opaque layer has effects.
+        let proj = fx::projection(view_proj, view);
+        let fx_on = (self.fx[0] > 0.0 || self.fx[1] > 0.0)
+            && matches!(self.fx_pipes, Some(Ok(_)))
+            && proj.is_some()
+            && self.layers.values().any(|l| l.visible && l.pass == Pass::Opaque
+                                          && l.u.extra[1] > 0.5);
+        if fx_on {
+            self.ensure_fx_targets();
+        }
+        // The targets can fail (effects_error): then no shade this frame.
+        let fx_on = fx_on && self.fx_targets.is_some() && matches!(self.fx_pipes, Some(Ok(_)));
+        let (p, ip) = proj.unwrap_or(([[0.0f64; 4]; 4], [[0.0f64; 4]; 4]));
         let t = &self.targets;
         let srgb = if self.srgb { 1.0 } else { 0.0 };
         let gl = Globals {
             view_proj: mat(view_proj)?, view: mat(view)?,
             viewport: [t.w as f32, t.h as f32, if perspective { 1.0 } else { 0.0 }, srgb],
             bg_top: self.bg.0, bg_bottom: self.bg.1,
+            proj: fx::cols(&p), inv_proj: fx::cols(&ip),
+            fx: if fx_on { [self.fx[0], self.fx[1], self.fx[2], self.scale] } else { [0.0; 4] },
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&gl));
         let tpx = self.triad_px();
@@ -542,6 +712,7 @@ impl Renderer {
                 view_proj: mat(tm)?, view: mat(tm)?,
                 viewport: [tpx as f32, tpx as f32, 0.0, srgb],
                 bg_top: self.bg.0, bg_bottom: self.bg.1,
+                proj: [[0.0; 4]; 4], inv_proj: [[0.0; 4]; 4], fx: [0.0; 4],
             };
             self.queue.write_buffer(&self.triad_buf, 0, bytemuck::bytes_of(&tg));
         }
@@ -577,6 +748,77 @@ impl Renderer {
         let frame_view = frame.as_ref().map(|f| f.texture.create_view(&Default::default()));
         let resolve = frame_view.as_ref().unwrap_or(&self.targets.off_view);
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut order: Vec<&Layer> = self.layers.values().filter(|l| l.visible).collect();
+        order.sort_by_key(|l| l.order);
+        let fx_parts = match (fx_on, &self.fx_pipes, &self.fx_targets) {
+            (true, Some(Ok(pipes)), Some(ft)) => Some((pipes, ft)),
+            _ => None,
+        };
+        if let Some((pipes, ft)) = fx_parts {
+            // 1. The normals and the depth of the layers with effects.
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("fx geometry"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &ft.norm, depth_slice: None, resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.5, b: 0.5,
+                                                                        a: 0.0 }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        // Depth 1 (pack_depth: 63 in each channel = 254).
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &ft.zbuf, depth_slice: None, resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color { r: 254.0 / 255.0,
+                                                                        g: 254.0 / 255.0,
+                                                                        b: 254.0 / 255.0,
+                                                                        a: 254.0 / 255.0 }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &ft.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0),
+                                                           store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+                });
+                rp.set_bind_group(0, &self.globals_bind, &[0]);
+                rp.set_bind_group(2, &self.atlas.bind, &[]);
+                for l in order.iter().filter(|l| l.pass == Pass::Opaque && l.u.extra[1] > 0.5) {
+                    draw_gbuf(&mut rp, pipes, l);
+                }
+            }
+            // 2. The occlusion and the cavity; 3. smoothed.
+            for (target, pipe, bind, label) in
+                [(&ft.raw, &pipes.effects, &ft.bind_effects, "fx effects"),
+                 (&ft.fin, &pipes.blur, &ft.bind_blur, "fx blur")] {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target, depth_slice: None, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                                                store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+                });
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, &self.globals_bind, &[0]);
+                rp.set_bind_group(1, bind, &[]);
+                rp.draw(0..3, 0..1);
+            }
+        }
+        // 4. The frame; the layers with effects read the result (fx_tex).
+        let frame_atlas = match fx_parts {
+            Some((_, ft)) => &ft.atlas,
+            None => &self.atlas.bind,
+        };
         {
             let (view, resolve_target) = match &self.targets.msaa {
                 Some(m) => (m, Some(resolve)),
@@ -598,14 +840,12 @@ impl Renderer {
                 timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
             });
             rp.set_bind_group(0, &self.globals_bind, &[0]);
-            rp.set_bind_group(2, &self.atlas.bind, &[]);
+            rp.set_bind_group(2, frame_atlas, &[]);
             if let Some((_, b)) = &self.default_bind {
                 rp.set_bind_group(1, b, &[0]);
             }
             rp.set_pipeline(&self.pipes.bg);
             rp.draw(0..3, 0..1);
-            let mut order: Vec<&Layer> = self.layers.values().filter(|l| l.visible).collect();
-            order.sort_by_key(|l| l.order);
             for pass in [Pass::Opaque, Pass::Depth, Pass::Overlay, Pass::LineXray, Pass::Line,
                          Pass::LineOverlay, Pass::Transparent, Pass::Text] {
                 for l in order.iter().filter(|l| l.pass == pass) {
@@ -626,6 +866,122 @@ impl Renderer {
             self.queue.present(f);
         }
         self.check()
+    }
+
+    /// Run `f` in error scopes of all kinds: Err(text) when wgpu found a
+    /// fault (a shader that does not compile for this backend is an
+    /// internal error, not a validation error).
+    fn scoped<T>(&self, f: impl FnOnce() -> T) -> Result<T, String> {
+        let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let out = f();
+        let errors = [pollster::block_on(validation.pop()), pollster::block_on(internal.pop()),
+                      pollster::block_on(oom.pop())];
+        match errors.into_iter().flatten().next() {
+            Some(e) => Err(e.to_string()),
+            None => Ok(out),
+        }
+    }
+
+    /// The pipelines of the screen-space shade. Err: this adapter cannot
+    /// draw it (no wgpu error leaves this function).
+    fn make_fx_pipes(&self) -> Result<FxPipes, String> {
+        let need = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        if !self.adapter.get_texture_format_features(FX_FORMAT).allowed_usages.contains(need) {
+            return Err(format!("this adapter cannot draw to {FX_FORMAT:?} and read it back"));
+        }
+        self.scoped(|| {
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("foamview fx"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("fx.wgsl").into()),
+            });
+            let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
+                binding, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+                },
+                count: None,
+            };
+            let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("fx"), entries: &[tex(0), tex(1), tex(2)],
+            });
+            let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("fx"),
+                bind_group_layouts: &[Some(&self.globals_layout), Some(&layout)],
+                immediate_size: 0,
+            });
+            let effects = screen_pipeline(&self.device, &pl, &module, "fs_effects", FX_FORMAT);
+            let blur = screen_pipeline(&self.device, &pl, &module, "fs_blur", FX_FORMAT);
+            let gbuf = gbuf_pipeline(&self.device, &self.layout, &self.module, "vs_surface",
+                                     "fs_gbuf", &pos_buffers());
+            let gbuf_s = gbuf_pipeline(&self.device, &self.layout, &self.module, "vs_scalar",
+                                       "fs_gbuf_s", &scalar_buffers());
+            FxPipes { layout, gbuf, gbuf_s, effects, blur }
+        })
+    }
+
+    /// The textures of the screen-space shade at the size of the frame.
+    /// When wgpu cannot make them, the shade stops (effects_error).
+    fn ensure_fx_targets(&mut self) {
+        let (w, h) = (self.targets.w, self.targets.h);
+        if self.fx_targets.as_ref().is_some_and(|f| f.w == w && f.h == h) {
+            return;
+        }
+        self.fx_targets = None;
+        let Some(Ok(pipes)) = &self.fx_pipes else { return };
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let made = self.scoped(|| {
+            let make = |label: &str, format: wgpu::TextureFormat, read: bool| {
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label), size, mip_level_count: 1, sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2, format,
+                    usage: if read {
+                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+                    } else {
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                    },
+                    view_formats: &[],
+                }).create_view(&Default::default())
+            };
+            let norm = make("fx normals", FX_FORMAT, true);
+            let zbuf = make("fx depth values", FX_FORMAT, true);
+            let depth = make("fx depth test", DEPTH, false);
+            let raw = make("fx raw", FX_FORMAT, true);
+            let fin = make("fx result", FX_FORMAT, true);
+            let group = |a: &wgpu::TextureView, b: &wgpu::TextureView, c: &wgpu::TextureView| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("fx"), layout: &pipes.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0,
+                                               resource: wgpu::BindingResource::TextureView(a) },
+                        wgpu::BindGroupEntry { binding: 1,
+                                               resource: wgpu::BindingResource::TextureView(b) },
+                        wgpu::BindGroupEntry { binding: 2,
+                                               resource: wgpu::BindingResource::TextureView(c) },
+                    ],
+                })
+            };
+            let bind_effects = group(&zbuf, &norm, &fin);
+            let bind_blur = group(&zbuf, &norm, &raw);
+            let atlas = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("atlas fx"), layout: &self.atlas_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(
+                        &self.atlas.view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(
+                        &self.atlas.sampler) },
+                    wgpu::BindGroupEntry { binding: 2,
+                                           resource: wgpu::BindingResource::TextureView(&fin) },
+                ],
+            });
+            FxTargets { w, h, norm, zbuf, depth, raw, fin, bind_effects, bind_blur, atlas }
+        });
+        match made {
+            Ok(t) => self.fx_targets = Some(t),
+            Err(e) => self.fx_pipes = Some(Err(e)),
+        }
     }
 
     fn configure(&mut self) {
@@ -723,29 +1079,7 @@ fn draw_layer<'a>(rp: &mut wgpu::RenderPass<'a>, p: &'a Pipelines, l: &'a Layer)
                 Pass::Depth => &p.s_depth,
                 _ => &p.s_opaque,
             });
-            match st {
-                STri::Indexed { vbuf, sbuf, nbuf, kbuf, parts, .. } => {
-                    rp.set_vertex_buffer(0, vbuf.slice(..));
-                    rp.set_vertex_buffer(1, sbuf.slice(..));
-                    rp.set_vertex_buffer(3, kbuf.as_ref().unwrap_or(sbuf).slice(..));
-                    // Without normals the slot gets the positions again
-                    // (the shader then uses the face normal).
-                    rp.set_vertex_buffer(2, nbuf.as_ref().unwrap_or(vbuf).slice(..));
-                    for (ibuf, count) in parts {
-                        rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                        rp.draw_indexed(0..*count, 0, 0..1);
-                    }
-                }
-                STri::Flat { parts, .. } => {
-                    for part in parts {
-                        rp.set_vertex_buffer(0, part.vbuf.slice(..));
-                        rp.set_vertex_buffer(1, part.sbuf.slice(..));
-                        rp.set_vertex_buffer(2, part.vbuf.slice(..));
-                        rp.set_vertex_buffer(3, part.kbuf.as_ref().unwrap_or(&part.sbuf).slice(..));
-                        rp.draw(0..(part.tris * 3) as u32, 0..1);
-                    }
-                }
-            }
+            draw_stri(rp, st);
         }
         Geom::SSeg { buf, sbuf, count } => {
             rp.set_pipeline(match l.pass {
@@ -757,6 +1091,52 @@ fn draw_layer<'a>(rp: &mut wgpu::RenderPass<'a>, p: &'a Pipelines, l: &'a Layer)
             rp.set_vertex_buffer(1, sbuf.slice(..));
             rp.draw(0..6, 0..*count);
         }
+    }
+}
+
+/// The buffers and the draw calls of triangles with a field (the pipeline
+/// and the bind groups are already set).
+fn draw_stri<'a>(rp: &mut wgpu::RenderPass<'a>, st: &'a STri) {
+    match st {
+        STri::Indexed { vbuf, sbuf, nbuf, kbuf, parts, .. } => {
+            rp.set_vertex_buffer(0, vbuf.slice(..));
+            rp.set_vertex_buffer(1, sbuf.slice(..));
+            rp.set_vertex_buffer(3, kbuf.as_ref().unwrap_or(sbuf).slice(..));
+            // Without normals the slot gets the positions again (the shader
+            // then uses the face normal).
+            rp.set_vertex_buffer(2, nbuf.as_ref().unwrap_or(vbuf).slice(..));
+            for (ibuf, count) in parts {
+                rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..*count, 0, 0..1);
+            }
+        }
+        STri::Flat { parts, .. } => {
+            for part in parts {
+                rp.set_vertex_buffer(0, part.vbuf.slice(..));
+                rp.set_vertex_buffer(1, part.sbuf.slice(..));
+                rp.set_vertex_buffer(2, part.vbuf.slice(..));
+                rp.set_vertex_buffer(3, part.kbuf.as_ref().unwrap_or(&part.sbuf).slice(..));
+                rp.draw(0..(part.tris * 3) as u32, 0..1);
+            }
+        }
+    }
+}
+
+/// A layer with effects in the geometry pass of the screen-space shade.
+fn draw_gbuf<'a>(rp: &mut wgpu::RenderPass<'a>, p: &'a FxPipes, l: &'a Layer) {
+    rp.set_bind_group(1, &l.bind, &[0]);
+    match &l.geom {
+        Geom::Tri { vbuf, ibuf, count } => {
+            rp.set_pipeline(&p.gbuf);
+            rp.set_vertex_buffer(0, vbuf.slice(..));
+            rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            rp.draw_indexed(0..*count, 0, 0..1);
+        }
+        Geom::STri(st) => {
+            rp.set_pipeline(&p.gbuf_s);
+            draw_stri(rp, st);
+        }
+        _ => {}
     }
 }
 
@@ -933,6 +1313,15 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // fx_tex: the result of the screen-space shade (textureLoad).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -940,10 +1329,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&globals_layout), Some(&layer_layout), Some(&atlas_layout)],
             immediate_size: 0,
         });
-        let pos = [Some(wgpu::VertexBufferLayout {
-            array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-        })];
+        let pos = pos_buffers();
         let seg = [Some(wgpu::VertexBufferLayout {
             array_stride: 24, step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
@@ -952,25 +1338,7 @@ impl Renderer {
             array_stride: 48, step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
         })];
-        let spos = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: 4, step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![1 => Float32],
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![2 => Float32x3],
-            }),
-            // The shade (extra.x = 1); else the scalars again, not used.
-            Some(wgpu::VertexBufferLayout {
-                array_stride: 4, step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![3 => Float32],
-            }),
-        ];
+        let spos = scalar_buffers();
         let sseg = [
             Some(wgpu::VertexBufferLayout {
                 array_stride: 24, step_mode: wgpu::VertexStepMode::Instance,
@@ -1019,7 +1387,8 @@ impl Renderer {
                                    wgpu::ColorWrites::empty()),
         };
         let zero = Globals { view_proj: [[0.0; 4]; 4], view: [[0.0; 4]; 4], viewport: [1.0; 4],
-                             bg_top: [0.0; 4], bg_bottom: [0.0; 4] };
+                             bg_top: [0.0; 4], bg_bottom: [0.0; 4], proj: [[0.0; 4]; 4],
+                             inv_proj: [[0.0; 4]; 4], fx: [0.0; 4] };
         let mk_globals = |label| {
             let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label), contents: bytemuck::bytes_of(&zero),
@@ -1045,12 +1414,28 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        // fx_tex when the screen-space shade is off: one pixel with a = 0
+        // (no layer with effects: fx_factor gives 1).
+        let white = device.create_texture_with_data(
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: Some("no fx"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: FX_FORMAT, usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[255, 128, 0, 0],
+        ).create_view(&Default::default());
+        let atlas_view = atlas_tex.create_view(&Default::default());
         let atlas_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("atlas"), layout: &atlas_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(
-                    &atlas_tex.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 0,
+                                       resource: wgpu::BindingResource::TextureView(&atlas_view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&white) },
             ],
         });
         let font = font_path.and_then(|p| std::fs::read(p).ok())
@@ -1062,8 +1447,10 @@ impl Renderer {
             globals_buf, globals_bind, triad_buf, triad_bind, layers: HashMap::new(),
             triad: Vec::new(),
             default_bind: None,
-            atlas: Atlas { tex: atlas_tex, bind: atlas_bind, x: 0, y: 0, row_h: 0,
-                           glyphs: HashMap::new() },
+            module, layout, globals_layout, atlas_layout,
+            fx: [0.0; 3], fx_pipes: None, fx_targets: None,
+            atlas: Atlas { tex: atlas_tex, bind: atlas_bind, view: atlas_view, sampler, x: 0, y: 0,
+                           row_h: 0, glyphs: HashMap::new() },
             font, bg: ([0.23, 0.25, 0.29, 1.0], [0.13, 0.15, 0.17, 1.0]), counter: 0, info,
         };
         r.configure();
@@ -1110,6 +1497,7 @@ impl Renderer {
             return;
         }
         self.targets = make_targets(&self.device, self.format, self.samples, w, h);
+        self.fx_targets = None;
         self.configure();
     }
 
@@ -1121,14 +1509,45 @@ impl Renderer {
         self.bg = ([top.0, top.1, top.2, 1.0], [bottom.0, bottom.1, bottom.2, 1.0]);
     }
 
+    /// The screen-space shade of the layers with effects (set_triangles,
+    /// set_scalar_triangles: effects=True), for each pixel (fx.wgsl): ambient
+    /// occlusion and cavity, 0..1 each (0 = off). radius: the reach of the
+    /// occlusion in world units. False: this adapter cannot draw it
+    /// (`effects_error` tells why); the layers then show without it.
+    #[pyo3(signature = (ao=0.0, cavity=0.0, radius=0.0))]
+    fn set_effects(&mut self, ao: f32, cavity: f32, radius: f32) -> PyResult<bool> {
+        self.check()?;
+        let amount = |x: f32| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
+        self.fx = [amount(ao), amount(cavity),
+                   if radius.is_finite() && radius > 0.0 { radius } else { 0.0 }];
+        if self.fx[0] <= 0.0 && self.fx[1] <= 0.0 {
+            return Ok(true);
+        }
+        if self.fx_pipes.is_none() {
+            self.fx_pipes = Some(self.make_fx_pipes());
+        }
+        Ok(matches!(self.fx_pipes, Some(Ok(_))))
+    }
+
+    /// Why this adapter cannot draw the screen-space shade, or None.
+    #[getter]
+    fn effects_error(&self) -> Option<String> {
+        match &self.fx_pipes {
+            Some(Err(e)) => Some(e.clone()),
+            _ => None,
+        }
+    }
+
     /// Triangles: points (N,3) float32, tris (M,3) uint32.
     /// mode: "opaque" | "overlay" (on a surface, depth bias) | "transparent"
     /// | "depth" (only the depth, no colour: it hides the lines behind it).
-    #[pyo3(signature = (name, points, tris, color, mode="opaque", lighting=true, specular=0.3))]
+    /// effects: an opaque layer gets the screen-space shade (set_effects).
+    #[pyo3(signature = (name, points, tris, color, mode="opaque", lighting=true, specular=0.3,
+                        effects=false))]
     #[allow(clippy::too_many_arguments)]
     fn set_triangles(&mut self, name: &str, points: PyReadonlyArray2<'_, f32>,
                      tris: PyReadonlyArray2<'_, u32>, color: (f32, f32, f32, f32), mode: &str,
-                     lighting: bool, specular: f32) -> PyResult<()> {
+                     lighting: bool, specular: f32, effects: bool) -> PyResult<()> {
         let p = points.as_array();
         let t = tris.as_array();
         if p.ncols() != 3 || t.ncols() != 3 {
@@ -1156,8 +1575,11 @@ impl Renderer {
             "depth" => Pass::Depth,
             _ => Pass::Opaque,
         };
-        self.put(name, Geom::Tri { vbuf, ibuf, count: tv.len() as u32 }, pass,
-                 lu(rgba(color), [if lighting { 1.0 } else { 0.0 }, specular, 0.0, 0.0]));
+        let mut u = lu(rgba(color), [if lighting { 1.0 } else { 0.0 }, specular, 0.0, 0.0]);
+        if effects {
+            u.extra[1] = 1.0;
+        }
+        self.put(name, Geom::Tri { vbuf, ibuf, count: tv.len() as u32 }, pass, u);
         Ok(())
     }
 
@@ -1239,10 +1661,12 @@ impl Renderer {
     /// points are fractions of the viewport from the bottom-left corner,
     /// drawn in front of the scene (a colour bar).
     /// ambient: the light on a face seen edge-on, 0..1 (0 = 0.18, as plain
-    /// surfaces).
+    /// surfaces). shade: a factor of the colour per point. effects: an
+    /// opaque layer gets the screen-space shade (set_effects).
     #[pyo3(signature = (name, points, tris, scalars, lut, clim, cell=false, normals=None,
                         opacity=1.0, nan_color=(0.66, 0.66, 0.66, 1.0), mode="opaque",
-                        lighting=true, specular=0.0, screen=false, ambient=0.0, shade=None))]
+                        lighting=true, specular=0.0, screen=false, ambient=0.0, shade=None,
+                        effects=false))]
     #[allow(clippy::too_many_arguments)]
     fn set_scalar_triangles(&mut self, name: &str, points: PyReadonlyArray2<'_, f32>,
                             tris: PyReadonlyArray2<'_, u32>, scalars: PyReadonlyArray1<'_, f32>,
@@ -1250,7 +1674,8 @@ impl Renderer {
                             normals: Option<PyReadonlyArray2<'_, f32>>, opacity: f32,
                             nan_color: (f32, f32, f32, f32), mode: &str, lighting: bool,
                             specular: f32, screen: bool, ambient: f32,
-                            shade: Option<PyReadonlyArray1<'_, f32>>) -> PyResult<()> {
+                            shade: Option<PyReadonlyArray1<'_, f32>>,
+                            effects: bool) -> PyResult<()> {
         self.check()?;
         let p = points.as_array();
         let t = tris.as_array();
@@ -1298,6 +1723,9 @@ impl Renderer {
         let mut u = scalar_uniform(&lut.as_array(), clim, opacity, nan_color, params, screen)?;
         if kv.is_some() {
             u.extra[0] = 1.0;
+        }
+        if effects && !screen {
+            u.extra[1] = 1.0;
         }
         let maxb = self.max_buffer() as usize;
         let geom = if !cell {
@@ -1436,6 +1864,8 @@ impl Renderer {
         let mut u = scalar_uniform(&lut.as_array(), clim, opacity.unwrap_or(old.color[3]), nan,
                                    old.params, old.scal[3] > 0.5)?;
         u.color[..3].copy_from_slice(&old.color[..3]);
+        // The shade of the vertices and the screen-space shade stay.
+        u.extra = old.extra;
         self.queue.write_buffer(&l.ubuf, 0, bytemuck::bytes_of(&u));
         l.u = Box::new(u);
         Ok(())
@@ -1558,4 +1988,49 @@ fn foamview_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ao::occlusion, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod shader_tests {
+    //! The shaders must compile for each backend of wgpu: an error of one
+    //! backend shows only at run time on that system (for example GLSL
+    //! cannot read a depth texture with textureLoad).
+    use naga::back::{glsl, hlsl, msl, spv};
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    fn check(name: &str, src: &str) {
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+        let info = Validator::new(ValidationFlags::all(), Capabilities::default())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+        msl::write_string(&module, &info, &msl::Options::default(),
+                          &msl::PipelineOptions::default())
+            .unwrap_or_else(|e| panic!("{name}: MSL: {e}"));
+        let mut text = String::new();
+        hlsl::Writer::new(&mut text, &hlsl::Options::default(), &hlsl::PipelineOptions::default())
+            .write(&module, &info, None)
+            .unwrap_or_else(|e| panic!("{name}: HLSL: {e}"));
+        spv::write_vec(&module, &info, &spv::Options::default(), None)
+            .unwrap_or_else(|e| panic!("{name}: SPIR-V: {e}"));
+        for version in [glsl::Version::Embedded { version: 300, is_webgl: false },
+                        glsl::Version::Desktop(330)] {
+            let options = glsl::Options { version, ..Default::default() };
+            for ep in &module.entry_points {
+                let pipe = glsl::PipelineOptions { shader_stage: ep.stage,
+                                                   entry_point: ep.name.clone(), multiview: None };
+                let mut text = String::new();
+                glsl::Writer::new(&mut text, &module, &info, &options, &pipe,
+                                  naga::proc::BoundsCheckPolicies::default())
+                    .and_then(|mut w| w.write())
+                    .unwrap_or_else(|e| panic!("{name}: GLSL {version:?} {}: {e}", ep.name));
+            }
+        }
+    }
+
+    #[test]
+    fn shaders_compile_for_all_backends() {
+        check("shaders.wgsl", include_str!("shaders.wgsl"));
+        check("fx.wgsl", include_str!("fx.wgsl"));
+    }
 }

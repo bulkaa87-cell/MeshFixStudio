@@ -80,9 +80,10 @@ opens STEP files of CAD programs and converts them to these mesh formats.
 - View > Ambient Occlusion (Ctrl+Shift+A) and View > Cavity
   (Ctrl+Shift+C), each on or off, with a shaded style. Ambient occlusion
   makes gaps, inner corners and holes darker. Cavity makes concave edges
-  darker and convex edges lighter. The program computes them from the
-  mesh in the background (a bar in the status bar), and keeps the result
-  while the model does not change.
+  darker and convex edges lighter. The 3D view draws them for each pixel
+  of the screen: the result does not depend on the triangles of the mesh.
+  With VTK, the program computes them for each vertex of the mesh in the
+  background (a bar in the status bar).
 - Undo and Reset. Languages: English and Ukrainian.
 - The 3D view works on all GPUs and without a GPU: wgpu (DX12, Vulkan,
   Metal), software adapters (WARP, lavapipe, llvmpipe), VTK, and a CPU

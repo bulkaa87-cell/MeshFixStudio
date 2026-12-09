@@ -780,6 +780,33 @@ def model_mm(mesh):
     return (p - lo) * (60.0 / (hi[0] - lo[0]))
 
 
+def from_mm(mesh, pts):
+    """Points in the mm of the test scene (model_mm) -> the view units."""
+    p = np.asarray(mesh.points, float)
+    lo, hi = p.min(axis=0), p.max(axis=0)
+    return lo + np.asarray(pts, float) * ((hi[0] - lo[0]) / 60.0)
+
+
+def mm_grid(x, y, z):
+    """Points on a grid: x, y, z are (low, high) or one value (mm)."""
+    axes = [np.linspace(*a, 5) if isinstance(a, tuple) else np.array([a])
+            for a in (x, y, z)]
+    return np.array(np.meshgrid(*axes, indexing="ij")).reshape(3, -1).T
+
+
+def shade_ratio(v, img, base, mesh, pts_mm) -> float:
+    """The mean brightness of the pixels of the points in `img` divided by
+    the same in `base` (the same camera, without the shade)."""
+    m = v.plotter.view_proj()
+    h, w = img.shape[:2]
+    c = np.c_[from_mm(mesh, pts_mm), np.ones(len(pts_mm))] @ np.asarray(m).T
+    x = np.clip(((c[:, 0] / c[:, 3]) * 0.5 + 0.5) * w, 0, w - 1).astype(int)
+    y = np.clip((0.5 - (c[:, 1] / c[:, 3]) * 0.5) * h, 0, h - 1).astype(int)
+    a = img[y, x].astype(float).mean(axis=1)
+    b = base[y, x].astype(float).mean(axis=1)
+    return float(np.mean(a / np.maximum(b, 1.0)))
+
+
 def part_look(win):
     print("2d. View > Visual Style, Ambient Occlusion, Cavity")
     from meshfix_studio import look
@@ -824,6 +851,20 @@ def part_look(win):
         check("wireframe: the surface hides the lines, no colour",
               v.actors["body"].style.get("depth_only"))
     win.act_style["shaded"].trigger()
+    pump(100)
+    # foamview draws the shade for each pixel (set_effects): no shade per
+    # vertex. VTK (FS_3D=vtk) gets the shade per vertex.
+    pixel = v.backend == "foamview" and hasattr(v.plotter, "set_effects")
+    if pixel:
+        # From the side of the foot of the block (-x) and from above.
+        body = actor_mesh(v.actors["body"])
+        b = np.asarray(body.bounds).reshape(3, 2)
+        c = b.mean(axis=1)
+        d = np.array([-1.0, -0.5, 1.2])
+        d *= 1.6 * float(np.linalg.norm(b[:, 1] - b[:, 0])) / np.linalg.norm(d)
+        v.plotter.camera_position = [tuple(c + d), tuple(c), (0.0, 0.0, 1.0)]
+        pump(100)
+        plain = v.plotter.screenshot(None, return_img=True)
     win.act_ao.setChecked(True)
     check("AO: the bar shows while the thread computes",
           win.shade_bar.isVisible() or v._shade_job is None)
@@ -835,7 +876,19 @@ def part_look(win):
     body = actor_mesh(v.actors["body"])
     k = (np.asarray(body.point_data[look.SHADE])
          if look.SHADE in body.point_data else None)
-    if v.backend == "foamview":
+    foot_mm = mm_grid((33.5, 35.5), (12.0, 28.0), 8.0)
+    far_mm = mm_grid((2.0, 6.0), (12.0, 28.0), 8.0)
+    if pixel:
+        check("AO: foamview draws it for each pixel, no shade per vertex",
+              v._fx and v.actors["body"].style.get("effects") and k is None
+              and v.plotter.effects_ok, (v._fx, k is None))
+        pump(100)
+        img = v.plotter.screenshot(None, return_img=True)
+        foot = shade_ratio(v, img, plain, body, foot_mm)
+        far = shade_ratio(v, img, plain, body, far_mm)
+        check("AO: darker at the foot of the block than far from it",
+              foot < far - 0.1 and far > 0.97, (round(foot, 3), round(far, 3)))
+    elif v.backend == "foamview":
         check("AO: the model has a shade", k is not None)
     if k is not None:
         p = model_mm(body)
@@ -853,7 +906,20 @@ def part_look(win):
     while v._shade_job is not None and not end.hasExpired():
         pump(50)
     body = actor_mesh(v.actors["body"])
-    if look.SHADE in body.point_data:
+    edge_mm = mm_grid(36.0, (12.0, 28.0), 30.0)
+    flat_mm = mm_grid((42.0, 50.0), (14.0, 26.0), 30.0)
+    if pixel:
+        pump(100)
+        img = v.plotter.screenshot(None, return_img=True)
+        edge = shade_ratio(v, img, plain, body, edge_mm)
+        flat = shade_ratio(v, img, plain, body, flat_mm)
+        check("Cavity: a convex edge lighter than a flat face",
+              edge > flat + 0.03, (round(edge, 3), round(flat, 3)))
+        check("Cavity: a flat face keeps its colour", abs(flat - 1.0) < 0.02,
+              round(flat, 3))
+        foot = shade_ratio(v, img, plain, body, mm_grid(35.8, (12.0, 28.0), 8.0))
+        check("Cavity: a concave edge darker", foot < 0.97, round(foot, 3))
+    elif look.SHADE in body.point_data:
         k = np.asarray(body.point_data[look.SHADE])
         p = model_mm(body)
         top_edge = np.isclose(p[:, 2], 30) & np.isclose(p[:, 0], 56)
@@ -872,7 +938,12 @@ def part_look(win):
     win.act_cavity.setChecked(False)
     pump(100)
     check("no shade: the plain model again",
-          look.SHADE not in actor_mesh(v.actors["body"]).point_data)
+          look.SHADE not in actor_mesh(v.actors["body"]).point_data
+          and not getattr(v.actors["body"], "style", {}).get("effects"))
+    if pixel:
+        img = v.plotter.screenshot(None, return_img=True)
+        check("no shade: the same pixels as before",
+              np.abs(img.astype(int) - plain.astype(int)).max() <= 2)
 
 
 def main():

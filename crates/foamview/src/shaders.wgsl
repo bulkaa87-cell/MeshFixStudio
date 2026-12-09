@@ -8,6 +8,13 @@ struct Globals {
     viewport: vec4<f32>,
     bg_top: vec4<f32>,
     bg_bottom: vec4<f32>,
+    // The screen-space shade (fx.wgsl): the projection (view -> clip) and
+    // its inverse; fx: x = ambient occlusion amount, y = cavity amount
+    // (0 = off), z = the reach of the occlusion (world units), w = device
+    // pixels per logical pixel.
+    proj: mat4x4<f32>,
+    inv_proj: mat4x4<f32>,
+    fx: vec4<f32>,
 };
 
 // Number of colours in the colour table of a layer (lut). Keep it equal to
@@ -27,7 +34,8 @@ struct Layer {
     // The colour of a value that is not a number (lib.rs puts 3e38 there).
     nan: vec4<f32>,
     // x: 1 = the vertices have a shade (location 3), a factor of the colour
-    // (ambient occlusion, cavity).
+    // (ambient occlusion, cavity). y: 1 = the layer has the screen-space
+    // shade (fx.wgsl, fx_factor).
     extra: vec4<f32>,
     lut: array<vec4<f32>, 256>,
 };
@@ -41,6 +49,35 @@ fn finish(c: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(select(c.rgb, lin, g.viewport.w > 0.5), c.a);
 }
 @group(1) @binding(0) var<uniform> layer: Layer;
+// The result of fx.wgsl (fs_blur): r = ambient occlusion (1 = open), g =
+// cavity as 0.5 + value / 2, a = 1 on the layers with effects. A white
+// 1 x 1 texture when the shade is off.
+@group(2) @binding(2) var fx_tex: texture_2d<f32>;
+
+// The factor of the colour of a layer with the screen-space shade. Keep
+// equal to fx::factor (fx.rs): the darkest occlusion leaves FX_AO_MIN of
+// the colour, cavity makes a concave edge up to FX_CAV_DARK darker and a
+// convex edge up to FX_CAV_LIGHT lighter.
+const FX_AO_MIN: f32 = 0.2;
+const FX_CAV_DARK: f32 = 0.45;
+const FX_CAV_LIGHT: f32 = 0.15;
+
+fn fx_factor(pos: vec4<f32>) -> f32 {
+    if (layer.extra.y < 0.5 || (g.fx.x <= 0.0 && g.fx.y <= 0.0)) {
+        return 1.0;
+    }
+    let size = vec2<i32>(textureDimensions(fx_tex));
+    let p = clamp(vec2<i32>(floor(pos.xy)), vec2<i32>(0, 0), size - vec2<i32>(1, 1));
+    let t = textureLoad(fx_tex, p, 0);
+    if (t.a < 0.5) {
+        return 1.0;
+    }
+    let ao = clamp(t.r, 0.0, 1.0);
+    let k_ao = mix(1.0, FX_AO_MIN + (1.0 - FX_AO_MIN) * ao * ao, g.fx.x);
+    let c = clamp(t.g * 2.0 - 1.0, -1.0, 1.0);
+    let k_cav = 1.0 + g.fx.y * select(FX_CAV_DARK * c, FX_CAV_LIGHT * c, c > 0.0);
+    return k_ao * k_cav;
+}
 
 // The colour of scalar s: the same rule as a VTK lookup table with
 // interpolation before the mapping — s comes interpolated per pixel, then
@@ -88,7 +125,7 @@ fn vs_surface(@location(0) p: vec3<f32>) -> SurfOut {
 
 @fragment
 fn fs_surface(i: SurfOut) -> @location(0) vec4<f32> {
-    let base = layer.color.rgb;
+    let base = layer.color.rgb * fx_factor(i.pos);
     if (layer.params.x < 0.5) {
         return finish(vec4<f32>(base, layer.color.a));
     }
@@ -131,7 +168,7 @@ fn vs_scalar(@location(0) p: vec3<f32>, @location(1) s: f32,
 
 @fragment
 fn fs_scalar(i: ScalOut) -> @location(0) vec4<f32> {
-    let base = lut_color(i.s).rgb * i.k;
+    let base = lut_color(i.s).rgb * i.k * fx_factor(i.pos);
     if (layer.params.x < 0.5) {
         return finish(vec4<f32>(base, layer.color.a));
     }
@@ -141,6 +178,53 @@ fn fs_scalar(i: ScalOut) -> @location(0) vec4<f32> {
     // params.z: the ambient part (0 = as plain surfaces).
     let amb = select(0.18, layer.params.z, layer.params.z > 0.0);
     return finish(vec4<f32>(light(base, n, i.vpos, amb), layer.color.a));
+}
+
+// ------------------------------------- geometry pass of the screen shade
+// The layers with effects, drawn into the textures that fx.wgsl reads:
+// the view-space normal turned to the camera (as the two-sided light),
+// as 0..1, and a = 1 on the layer. The depth goes to the depth texture.
+
+// The geometry pass of the screen-space shade (fx.wgsl): the normal in view
+// space, turned to the camera (a = 1: a layer with effects is here), and the
+// depth of the pixel in a colour target of 8-bit channels: GL cannot read a
+// depth texture, and a float target is optional (not on each adapter).
+struct GbufOut {
+    @location(0) normal: vec4<f32>,
+    @location(1) depth: vec4<f32>,
+};
+
+// The depth 0..1 in 24 bits: 6 bits in each channel, stored as 4 b + 2
+// (depth_at in fx.wgsl reads it).
+fn pack_depth(z: f32) -> vec4<f32> {
+    let u = u32(round(clamp(z, 0.0, 1.0) * 16777215.0));
+    let b = vec4<u32>(u & 63u, (u >> 6u) & 63u, (u >> 12u) & 63u, (u >> 18u) & 63u);
+    return (vec4<f32>(b) * 4.0 + vec4<f32>(2.0, 2.0, 2.0, 2.0)) / 255.0;
+}
+
+fn gbuf_out(n0: vec3<f32>, vpos: vec3<f32>, z: f32) -> GbufOut {
+    var v = normalize(-vpos);
+    if (g.viewport.z < 0.5) {
+        v = vec3<f32>(0.0, 0.0, 1.0);
+    }
+    let n = select(n0, -n0, dot(n0, v) < 0.0);
+    var o: GbufOut;
+    o.normal = vec4<f32>(n * 0.5 + vec3<f32>(0.5, 0.5, 0.5), 1.0);
+    o.depth = pack_depth(z);
+    return o;
+}
+
+@fragment
+fn fs_gbuf(i: SurfOut) -> GbufOut {
+    return gbuf_out(normalize(cross(dpdx(i.vpos), dpdy(i.vpos))), i.vpos, i.pos.z);
+}
+
+@fragment
+fn fs_gbuf_s(i: ScalOut) -> GbufOut {
+    let face = normalize(cross(dpdx(i.vpos), dpdy(i.vpos)));
+    let ln = length(i.nrm);
+    let n = select(face, i.nrm / max(ln, 1e-20), layer.params.w > 0.5 && ln > 1e-20);
+    return gbuf_out(n, i.vpos, i.pos.z);
 }
 
 // ---------------------------------------------------------- thick lines

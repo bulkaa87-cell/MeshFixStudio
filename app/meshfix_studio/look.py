@@ -1,11 +1,15 @@
 """The look of the model in the 3D view (View > Visual Style, Ambient
-Occlusion, Cavity): the edges of the triangles, and a shade per vertex.
+Occlusion, Cavity): the edges of the triangles, and the shade.
 
-The shade is a factor of the colour of each vertex: ambient occlusion makes
-the places that the light cannot easily reach darker (gaps, corners,
-holes), cavity makes the concave edges darker and the convex edges
-lighter. Both are computed from the mesh, once per mesh (a cache), and
-work with each renderer of the view (foamview on the GPU or the CPU, VTK).
+The shade is a factor of the colour: ambient occlusion makes the places
+that the light cannot easily reach darker (gaps, corners, holes), cavity
+makes the concave edges darker and the convex edges lighter.
+
+foamview draws the shade for each pixel of the screen (set_effects, the FX_
+values): it does not depend on the triangles. VTK, an old foamview and an
+adapter that cannot do it get a shade per vertex, computed from the mesh
+once per mesh (a cache). That shade follows the triangles: on the long,
+thin triangles of a CAD mesh it can look torn.
 """
 
 from __future__ import annotations
@@ -37,8 +41,15 @@ DEFAULT_STYLE = "shaded"
 
 SHADE = "Shade"                 # the point array of the shade
 
-# Ambient occlusion: rays per vertex, and the reach as a part of the model
-# diagonal (things farther away do not darken a vertex).
+# The shade for each pixel (foamview, set_effects): the amounts (0..1) and
+# the reach of the occlusion as a part of the model diagonal.
+FX_AO = 1.0
+FX_CAVITY = 1.0
+FX_REACH = 0.05
+
+# The shade per vertex (VTK). Ambient occlusion: rays per vertex, and the
+# reach as a part of the model diagonal (things farther away do not darken
+# a vertex).
 AO_RAYS = 32
 AO_REACH = 0.15
 AO_MIN = 0.2                    # the factor of a fully closed vertex

@@ -243,6 +243,11 @@ class MeshViewport(vp.Viewport):
         # The number of bodies of the whole model (the window sets it). A
         # body keeps its colour when the view shows only some bodies.
         self.n_bodies = 0
+        # foamview: the shade for each pixel (_screen_shade). A new renderer
+        # that cannot draw it (on_effects) gets the shade per vertex.
+        if hasattr(self.plotter, "set_effects"):
+            self.plotter.on_effects = lambda _ok: QtCore.QTimer.singleShot(
+                0, self._redraw_body)
 
     # ------------------------------------------------------------ the look
     # View > Visual Style, Ambient Occlusion, Cavity (look.py).
@@ -251,6 +256,7 @@ class MeshViewport(vp.Viewport):
     cavity = False
     _top = None                         # VTK: the renderer of the x-ray lines
     _shown = None                       # the last mesh of show_body
+    _fx = False                         # foamview draws the shade (per pixel)
 
     def set_look(self, style: str | None = None, ao: bool | None = None,
                  cavity: bool | None = None) -> None:
@@ -268,6 +274,23 @@ class MeshViewport(vp.Viewport):
     def _vtk(self) -> bool:
         return self.backend != "foamview"
 
+    def _redraw_body(self) -> None:
+        if self._shown is not None:
+            self.show_body(self._shown)
+
+    def _screen_shade(self, mesh) -> bool:
+        """foamview: the shade for each pixel (look.FX_*). True: it draws
+        it, so the shade per vertex is not necessary. False: VTK, an old
+        foamview, an adapter that cannot, or no shade now."""
+        p = self.plotter
+        if self._vtk or not hasattr(p, "set_effects"):
+            return False
+        want = look.has_surface(self.style) and (self.ao or self.cavity)
+        reach = look.FX_REACH * max(float(mesh.length), 1e-12) if want else 0.0
+        ok = p.set_effects(look.FX_AO if want and self.ao else 0.0,
+                           look.FX_CAVITY if want and self.cavity else 0.0, reach)
+        return want and bool(ok)
+
     def show_body(self, mesh, reset=False):
         """The model in the visual style, with the shade (look.py)."""
         self._drop("edges")
@@ -279,7 +302,8 @@ class MeshViewport(vp.Viewport):
         if "Normals" not in mesh.point_data:
             mesh = geo.display_mesh(mesh)
         lines_of = mesh                 # the edges: of the model itself
-        if look.has_surface(self.style) and (self.ao or self.cavity):
+        self._fx = self._screen_shade(mesh)
+        if look.has_surface(self.style) and (self.ao or self.cavity) and not self._fx:
             try:
                 mesh = self._shade_cache.peek(
                     mesh, look.shaded_key(self.ao, self.cavity))
@@ -405,6 +429,8 @@ class MeshViewport(vp.Viewport):
             return args
         if style.startswith("wireframe"):
             args = {"depth_only": True}
+        elif self._fx:
+            args["effects"] = True
         elif shaded:
             args["shade"] = look.SHADE
         return args

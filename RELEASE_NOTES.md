@@ -3,6 +3,18 @@ VTK): open a mesh, see its problems in 3D, repair it, and export it.
 
 The program does not need Python.
 
+## What is new in 0.4.11
+
+- View > Ambient Occlusion and View > Cavity: the 3D view now draws the
+  shade for each pixel of the screen, as Blender does. The shade no longer
+  depends on the triangles of the mesh. In 0.4.10 the shade was a value
+  for each vertex, and on the long, thin triangles of a CAD mesh it looked
+  torn. Now gaps, holes and edges show clean, at once, without a
+  computation in the background. This works on the GPU, on the software
+  adapters and on the CPU renderer. With VTK, and on an adapter that
+  cannot draw it, the program computes the shade for each vertex, as
+  before.
+
 ## What is new in 0.4.10
 
 - Export Each Body: a new button and File > Export Each Body. Select a

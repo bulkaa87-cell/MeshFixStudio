@@ -17,6 +17,10 @@ raw-window-handle = "0.6.2"
 rayon = "1"
 wgpu = "30.0.1"
 
+[dev-dependencies]
+# The shaders must compile for each backend (shader tests in lib.rs).
+naga = { version = "30.0.1", features = ["wgsl-in", "glsl-out", "hlsl-out", "msl-out", "spv-out"] }
+
 [lib]
 name = "foamview"
 crate-type = ["cdylib", "rlib"]
