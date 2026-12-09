@@ -1,6 +1,10 @@
 """The look of the model in the 3D view (View > Visual Style, Ambient
 Occlusion, Cavity): the edges of the triangles, and the shade.
 
+SHARED CODE: MeshFix Studio and OpenFOAM Studio both use it, through
+foamview.viewport (Viewport.set_look, LookMenu). It was look.py of the
+MeshFix Studio application.
+
 The shade is a factor of the colour: ambient occlusion makes the places
 that the light cannot easily reach darker (gaps, corners, holes), cavity
 makes the concave edges darker and the convex edges lighter.
@@ -215,7 +219,7 @@ def occlusion(mesh, normals: np.ndarray) -> np.ndarray | None:
     """Ambient occlusion of each point (1 = open, 0 = closed), or None when
     foamview has no `occlusion` (an old build)."""
     try:
-        from foamview import _native
+        from . import _native
     except ImportError:
         return None
     fn = getattr(_native, "occlusion", None)
@@ -236,7 +240,7 @@ class ShadeCache:
     def __init__(self, size: int = 8):
         self.size = size
         self._data: OrderedDict = OrderedDict()
-        # The view reads, a worker thread writes (MeshViewport).
+        # The view reads, a worker thread writes (Viewport._start_shade).
         self._lock = threading.Lock()
 
     @staticmethod
@@ -298,7 +302,7 @@ def shaded_key(ao: bool, cav: bool) -> str:
 def shaded_mesh(mesh, ao: bool, cav: bool, cache: ShadeCache | None = None):
     """The mesh to show with the shade: a copy with the long triangles
     divided (refine), with the point array SHADE. `mesh` itself when there
-    is no shade. Slow for a large mesh (seconds): MeshViewport calls it in
+    is no shade. Slow for a large mesh (seconds): Viewport calls it in
     a worker thread, and finds the result in the cache (shaded_key)."""
     if not (ao or cav) or mesh is None or not mesh.n_points:
         return mesh

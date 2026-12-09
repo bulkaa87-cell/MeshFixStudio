@@ -170,6 +170,13 @@ def part_window():
              if win.view.chk[k].isVisibleTo(win)]
     check("problem layer toggles shown", len(shown) == 4, shown)
     check("no «All» button", not win.view.btn_fit_all.isVisibleTo(win))
+    acts = win.menu_help.actions()
+    check("Help: «Check for Updates…», a separator, «About MeshFix Studio»",
+          [a.text() for a in acts]
+          == ["Check for Updates…", "", "About MeshFix Studio"]
+          and acts[0] is win.act_update and acts[1].isSeparator()
+          and win.update_badge.action is win.act_update,
+          [a.text() for a in acts])
     print(f"      3D: {win.lbl_3d.text()}", flush=True)
     return win
 
@@ -809,7 +816,7 @@ def shade_ratio(v, img, base, mesh, pts_mm) -> float:
 
 def part_look(win):
     print("2d. View > Visual Style, Ambient Occlusion, Cavity")
-    from meshfix_studio import look
+    from foamview import look
     plate = pv.Box(bounds=(0, 60, 0, 40, 0, 8)).triangulate().subdivide(1)
     block = pv.Box(bounds=(36, 56, 8, 32, 8, 30)).triangulate().subdivide(1)
     paths = [os.path.join(TMP, "plate.stl"), os.path.join(TMP, "block.stl")]

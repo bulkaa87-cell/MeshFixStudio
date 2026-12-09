@@ -319,7 +319,6 @@ def _run_probe(args: list[str]) -> tuple[bool, str]:
     програму, а GL / OpenGL не чіпає контекст VTK цього процесу."""
     import json
     import subprocess
-    import sys
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     # The same foamview package as in this process (a test can use a build
     # from another folder), not the first one on the path.
@@ -2229,8 +2228,32 @@ class Plotter:
         self.interactor.release()
 
 
+def _stdout_for_child() -> None:
+    """A frozen GUI program (console=False) can start with sys.stdout None.
+    A probe child must write its result line to the pipe of the parent:
+    open the standard output handle that the parent gave."""
+    if sys.stdout is not None:
+        return
+    try:
+        sys.stdout = open(1, "w", encoding="utf-8", closefd=False)
+        return
+    except OSError:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+            handle = ctypes.windll.kernel32.GetStdHandle(-11)
+            fd = msvcrt.open_osfhandle(handle, os.O_WRONLY)
+            sys.stdout = open(fd, "w", encoding="utf-8", closefd=False)
+        except OSError:
+            pass
+
+
 def probe_main(argv: list[str]) -> int:
-    """The probe of a child process: the arguments after «--probe»."""
+    """The probe of a child process: the arguments after «--probe» (or
+    after «--foamview-probe» of a frozen program, see probe_command)."""
+    _stdout_for_child()
     return _probe_main(argv)
 
 

@@ -9,6 +9,10 @@
 5. The badge: «v…» at the start, «Update to X» after a newer release, the
    latest version gives the plain version; a click on a copy from source
    opens the page (not an install).
+6. Help > «Check for Updates…»: the answer in a box (a newer version: a
+   question, «Later» changes nothing; the latest version; an error), then
+   «Update to X…» does what a click on the badge does. A command during
+   the check at the start gives one answer.
 
     python tests/test_update.py
 """
@@ -163,8 +167,81 @@ def main():
     check("an error: the plain version, the error in the tooltip",
           badge.state == "failed" and badge.text() == "v0.4.3"
           and "404" in badge.toolTip(), badge.toolTip())
-    srv.shutdown()
     win.close()
+
+    print("6. Help > Check for Updates…")
+    os.environ["UPDATE_API_URL"] = base + "/latest.json"
+
+    def wait(b):
+        t0 = time.monotonic()
+        while (b.state == "checking" or b._ask) and time.monotonic() - t0 < 15:
+            app.processEvents(QtCore.QEventLoop.AllEvents, 50)
+
+    def make():
+        w = QtWidgets.QMainWindow()
+        menu = w.menuBar().addMenu("Help")
+        about = menu.addAction("About")
+        b = up.add_badge(w, app_name="MeshFix Studio", version="0.4.3",
+                         repo="x/y", frozen=False)
+        act = up.add_menu_action(menu, b, before=about)
+        seen, pages = [], []
+
+        def answer(kind, text, yes=None):
+            seen.append((kind, str(text)))
+            return False                    # «Later»
+        b._answer = answer
+        b.open_page = lambda: pages.append(True)
+        return w, menu, about, b, act, seen, pages
+
+    w, menu, about, b, act, seen, pages = make()
+    acts = menu.actions()
+    check("the command is in Help, before «About»",
+          act in acts and acts.index(act) < acts.index(about), acts)
+    check("its text: «Check for Updates…»",
+          act.text() == str(up.tr("Check for Updates…")), act.text())
+    act.trigger()
+    wait(b)
+    check("a newer version: one question with the versions",
+          [k for k, _t in seen] == ["question"] and "9.9.9" in seen[0][1]
+          and "0.4.3" in seen[0][1], seen)
+    check("«Later»: no update, no page", pages == [], pages)
+    check("then the text of the command: «Update to 9.9.9…»",
+          act.text() == str(up.tr("Update to {new}…", new="9.9.9")), act.text())
+    act.trigger()
+    app.processEvents()
+    check("«Update to 9.9.9…» does what the badge does (from source: the page)",
+          pages == [True] and len(seen) == 1, (pages, seen))
+    w.close()
+
+    os.environ["UPDATE_AS_VERSION"] = "9.9.9"
+    w, menu, about, b, act, seen, pages = make()
+    act.trigger()
+    wait(b)
+    check("the latest version: an information box",
+          [k for k, _t in seen] == ["information"] and "0.4.3" not in seen[0][1]
+          and "9.9.9" in seen[0][1], seen)
+    check("the latest version: the text stays «Check for Updates…»",
+          act.text() == str(up.tr("Check for Updates…")), act.text())
+    w.close()
+    os.environ.pop("UPDATE_AS_VERSION")
+
+    os.environ["UPDATE_API_URL"] = base + "/missing.json"
+    w, menu, about, b, act, seen, pages = make()
+    act.trigger()
+    wait(b)
+    check("an error: a warning with the error",
+          [k for k, _t in seen] == ["warning"] and "404" in seen[0][1], seen)
+    w.close()
+
+    os.environ["UPDATE_API_URL"] = base + "/latest.json"
+    w, menu, about, b, act, seen, pages = make()
+    b.check()                               # the check at the start runs
+    act.trigger()
+    wait(b)
+    check("a command during a running check: one answer",
+          [k for k, _t in seen] == ["question"], seen)
+    w.close()
+    srv.shutdown()
     print("FAILED: " + ", ".join(FAILS) if FAILS else "update: all checks passed")
     return 1 if FAILS else 0
 

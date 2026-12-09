@@ -8,21 +8,32 @@ keeps those in a subclass. FlowLayout was fs_panels.FlowLayout.
 The view draws with foamview.level.select_level(): foamview on a GPU, on a
 software adapter, VTK (pyvistaqt), or the foamview CPU renderer.
 
+THE LOOK (foamview.look): View > Visual Style, Ambient Occlusion and Cavity.
+Viewport.set_look() changes it, LookMenu puts the commands into a menu of
+the window and keeps them in the settings, shade_bar() is the bar of the
+status bar while the shade per vertex is computed. Both programs use these:
+a change here reaches both.
+
 The inline comments are in Ukrainian: they come from the source modules.
 """
 
 from __future__ import annotations
 
 import os
+import sys
+import threading
 
 os.environ.setdefault("QT_API", "pyside6")
 
 import numpy as np
 import pyvista as pv
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from meshfix import check as geo
+from meshfix import i18n as _i18n
 from meshfix.i18n import tr
+
+from . import look
 
 COL_BODY = "#b9c4cf"
 COL_HOLE = "#ff2d2d"
@@ -30,6 +41,18 @@ COL_FLIP = "#e252d8"      # грані вивернутих частин
 COL_NM = "#ffd23f"        # non-manifold ребра
 COL_DEGEN = "#5ef08a"     # вироджені трикутники
 COL_SPOT = "#00e5ff"      # куди підлетіла камера
+COL_SELECTED = "#ff9500"  # the selected model (bodies, a refinement box)
+COL_EDGE = "#1b1f24"      # the edges on the surfaces (View > Visual Style)
+COL_WIRE = "#d8dee6"      # the edges of a wireframe of one body
+COL_HIDDEN = "#aab4bf"    # the edges behind the surfaces
+HIDDEN_OPACITY = 0.3
+
+
+def count_text(n) -> str:
+    """A whole number with groups of three digits: «1,234» in English,
+    «1 234» in Ukrainian."""
+    text = f"{int(n):,}"
+    return text.replace(",", " ") if _i18n.language() == "uk" else text
 
 PROBLEM_LAYERS = {
     "holes": ("Holes", COL_HOLE,
@@ -128,8 +151,12 @@ class Viewport(QtWidgets.QWidget):
     """The «3D» view: the model, its problem layers, the ruler and the view
     buttons. A program adds its own layers in a subclass: EXTRA_CHECKS
     gives more check boxes (OpenFOAM Studio: the domain, the refinement
-    boxes, the point in the flow, the flow direction), and its methods add
-    the actors (self.plotter.add_mesh, self.actors[key]).
+    boxes, the point in the flow, the flow direction), its controls go into
+    self.bar, and its methods add the actors (self.plotter.add_mesh,
+    self.actors[key]). body_colors() gives the colour of the model.
+
+    The look of the model (set_look): the visual style, ambient occlusion
+    and cavity (foamview.look).
     """
 
     # (key, label, checked) of the check boxes under the view.
@@ -149,6 +176,22 @@ class Viewport(QtWidgets.QWidget):
     # Хто малює «3D» (текст для рядка стану, причина вибору) — і коли
     # віджет сам перейшов на запасний рівень під час роботи.
     level_changed = QtCore.Signal(str, str)
+    # The shade per vertex (Ambient Occlusion, Cavity on VTK, or on a
+    # renderer that cannot draw the shade for each pixel) is computed in a
+    # thread: shade_busy(True) at the start, (False) at the end (shade_bar).
+    shade_busy = QtCore.Signal(bool)
+    _shade_done = QtCore.Signal(object)
+
+    # The layers that show and hide with the check box of another layer.
+    LINKED = {"body": ("selected", "edges", "hidden")}
+
+    # View > Visual Style, Ambient Occlusion, Cavity (foamview.look).
+    style = look.DEFAULT_STYLE
+    ao = False
+    cavity = False
+    _top = None                         # VTK: the renderer of the x-ray lines
+    _shown = None                       # the last mesh of show_body
+    _fx = False                         # foamview draws the shade (per pixel)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -167,6 +210,14 @@ class Viewport(QtWidgets.QWidget):
         self.actors: dict[str, object] = {}
         self._body_bounds: tuple | None = None
         self._label: dict[str, str] = {}
+        self._shade_cache = look.ShadeCache()
+        self._shade_job = None          # the request that the thread computes
+        self._shade_done.connect(self._shade_ready)
+        # foamview: the shade for each pixel (_screen_shade). A new renderer
+        # that cannot draw it (on_effects) gets the shade per vertex.
+        if hasattr(self.plotter, "set_effects"):
+            self.plotter.on_effects = lambda _ok: QtCore.QTimer.singleShot(
+                0, self._redraw_body)
 
         # Рядок, що ПЕРЕНОСИТЬСЯ: у звичайному рядку ці шістнадцять віджетів
         # не давали вікну стати вужчим за ~1750 px (див. panels.FlowLayout).
@@ -177,6 +228,8 @@ class Viewport(QtWidgets.QWidget):
         bar_box.setSizePolicy(policy)
         bar = FlowLayout(bar_box, spacing=6)
         bar.setContentsMargins(6, 2, 6, 4)
+        # A subclass adds its own controls at the end of the row.
+        self.bar = bar
         self.chk = {}
         for key, label, default in (self.BASE_CHECKS + self.EXTRA_CHECKS
                                     + self.END_CHECKS):
@@ -268,6 +321,14 @@ class Viewport(QtWidgets.QWidget):
     # --- керування акторами ---------------------------------------------
 
     def _drop(self, key: str):
+        if self._top is not None and key in self.actors:
+            # VTK: an x-ray layer is in the top renderer (_to_top).
+            item = self.actors[key]
+            for a in (item if isinstance(item, list) else [item]):
+                try:
+                    self._top.RemoveActor(a)
+                except Exception:                           # noqa: BLE001
+                    pass
         if key in self.actors:
             # Шар може бути з КІЛЬКОХ акторів: лінійка це три лінійки по
             # осях плюс підпис. Тому список — не виняток, а звичайний
@@ -281,14 +342,20 @@ class Viewport(QtWidgets.QWidget):
             del self.actors[key]
 
     def set_visible(self, key: str, visible: bool):
-        item = self.actors.get(key)
-        if item is None:
+        """Show or hide the layer `key` and its LINKED layers."""
+        found = False
+        for k in (key, *self.LINKED.get(key, ())):
+            item = self.actors.get(k)
+            if item is None:
+                continue
+            found = True
+            for a in (item if isinstance(item, list) else [item]):
+                try:
+                    a.SetVisibility(visible)
+                except Exception:
+                    pass
+        if not found:
             return
-        for a in (item if isinstance(item, list) else [item]):
-            try:
-                a.SetVisibility(visible)
-            except Exception:
-                pass
         try:
             self.plotter.render()
         except Exception:
@@ -377,6 +444,50 @@ class Viewport(QtWidgets.QWidget):
         self.plotter.render()
 
     def show_body(self, mesh, reset=False):
+        """The model in the visual style, with the shade (set_look).
+
+        foamview draws the shade for each pixel (_screen_shade). Else the
+        shade is per vertex: a thread computes it (_start_shade), the model
+        shows at once without it and again when the shade is ready."""
+        self._drop("edges")
+        self._drop("hidden")
+        self._shown = mesh
+        if mesh is None or not mesh.n_cells:
+            self._draw_body(mesh, reset)
+            return
+        if "Normals" not in mesh.point_data:
+            mesh = geo.display_mesh(mesh)
+        lines_of = mesh                 # the edges: of the model itself
+        self._fx = self._screen_shade(mesh)
+        if look.has_surface(self.style) and (self.ao or self.cavity) and not self._fx:
+            try:
+                mesh = self._shade_cache.peek(
+                    mesh, look.shaded_key(self.ao, self.cavity))
+            except KeyError:
+                # Show the model now without the shade; the thread computes
+                # it, and _shade_ready shows the model again.
+                self._start_shade(self._shown, mesh)
+        if self._vtk:
+            # VTK draws the visible edges of a wireframe with its
+            # hidden-line pass (body_style).
+            self.renderer_hlr(self.style.startswith("wireframe")
+                              and look.hides_lines(self.style))
+        self._draw_body(mesh, reset)
+        if self.style == "wireframe":
+            self._hide_actor("body")    # only the lines, no surface
+        elif self._vtk and self.style in ("shaded_hidden", "shaded_visible"):
+            # VTK draws the edges of the surface itself, without flicker.
+            try:
+                prop = self.actors["body"].GetProperty()
+                prop.SetEdgeVisibility(True)
+                prop.SetEdgeColor(QtGui.QColor(COL_EDGE).getRgbF()[:3])
+            except Exception:                               # noqa: BLE001
+                pass
+        self._show_edges(lines_of)
+        self.set_visible("body", self.chk["body"].isChecked())
+        self.plotter.render()
+
+    def _draw_body(self, mesh, reset=False):
         """Показує тіло. Нормалі мають бути ВЖЕ пораховані.
 
         `smooth_shading=True` тут стояти не може: pyvista на кожен показ
@@ -407,11 +518,212 @@ class Viewport(QtWidgets.QWidget):
             self.fit_body()
         self.plotter.render()
 
-    def body_style(self, mesh) -> dict:
+    def body_colors(self, mesh) -> dict:
         """The colour arguments of add_mesh for the body. A subclass can
         colour the body by a cell array (MeshFix Studio: one colour for
-        each body)."""
+        each body: scalars, preference "cell", cmap, clim)."""
         return {"color": COL_BODY}
+
+    def body_style(self, mesh) -> dict:
+        """The arguments of add_mesh for the body: the colours
+        (body_colors), the visual style and the shade."""
+        args = self.body_colors(mesh)
+        style = self.style
+        shaded = mesh.point_data.get(look.SHADE) is not None
+        if self._vtk:
+            if style.startswith("wireframe") and look.hides_lines(style):
+                # The hidden-line pass of VTK draws the visible edges of a
+                # body in wireframe (renderer_hlr).
+                args.update(style="wireframe", line_width=1.0)
+            elif shaded:
+                mesh.point_data["ShadeRGB"] = self._vtk_rgb(mesh)
+                args = {"scalars": "ShadeRGB", "rgb": True,
+                        "preference": "point"}
+            return args
+        if style.startswith("wireframe"):
+            args = {"depth_only": True}
+        elif self._fx:
+            args["effects"] = True
+        elif shaded:
+            args["shade"] = look.SHADE
+        return args
+
+    # --- the look (View > Visual Style, Ambient Occlusion, Cavity) ----------
+
+    def set_look(self, style: str | None = None, ao: bool | None = None,
+                 cavity: bool | None = None) -> None:
+        """Change the look and draw the model again. style: a key of
+        look.STYLES; ao, cavity: on or off. None keeps the value."""
+        if style is not None and style in look.STYLE_KEYS:
+            self.style = style
+        if ao is not None:
+            self.ao = bool(ao)
+        if cavity is not None:
+            self.cavity = bool(cavity)
+        if self._shown is not None:
+            self.show_body(self._shown)
+
+    @property
+    def _vtk(self) -> bool:
+        return self.backend != "foamview"
+
+    def _redraw_body(self) -> None:
+        if self._shown is not None:
+            self.show_body(self._shown)
+
+    def _screen_shade(self, mesh) -> bool:
+        """foamview: the shade for each pixel (look.FX_*). True: it draws
+        it, so the shade per vertex is not necessary. False: VTK, an old
+        foamview, an adapter that cannot, or no shade now."""
+        p = self.plotter
+        if self._vtk or not hasattr(p, "set_effects"):
+            return False
+        want = look.has_surface(self.style) and (self.ao or self.cavity)
+        reach = look.FX_REACH * max(float(mesh.length), 1e-12) if want else 0.0
+        ok = p.set_effects(look.FX_AO if want and self.ao else 0.0,
+                           look.FX_CAVITY if want and self.cavity else 0.0, reach)
+        return want and bool(ok)
+
+    def _start_shade(self, shown, mesh) -> None:
+        job = (shown, self.ao, self.cavity)
+        self._shade_job = job
+        self.shade_busy.emit(True)
+        cache = self._shade_cache
+
+        def run():
+            try:
+                look.shaded_mesh(mesh, job[1], job[2], cache)
+            except Exception as exc:                        # noqa: BLE001
+                # No shade, and no new try for this mesh.
+                print(f"shade: {exc}", file=sys.stderr)
+                cache.get(mesh, look.shaded_key(job[1], job[2]), lambda: mesh)
+            self._shade_done.emit(job)
+
+        threading.Thread(target=run, name="shade", daemon=True).start()
+
+    @QtCore.Slot(object)
+    def _shade_ready(self, job) -> None:
+        if job is not self._shade_job:
+            return                      # an old request: a newer one runs
+        self._shade_job = None
+        self.shade_busy.emit(False)
+        shown, ao, cav = job
+        if (shown is self._shown and ao == self.ao and cav == self.cavity
+                and look.has_surface(self.style)):
+            self.show_body(shown)
+
+    def renderer_hlr(self, on: bool) -> bool:
+        """VTK: the hidden-line removal of the main renderer (wireframe
+        without the hidden edges). Returns True when it is on."""
+        try:
+            self.plotter.renderer.SetUseHiddenLineRemoval(bool(on))
+        except Exception:                                   # noqa: BLE001
+            return False
+        return bool(on)
+
+    def _hide_actor(self, key: str) -> None:
+        """Remove the actor, but keep the bounds of the model."""
+        item = self.actors.pop(key, None)
+        if item is not None:
+            try:
+                self.plotter.remove_actor(item, render=False)
+            except Exception:                               # noqa: BLE001
+                pass
+
+    def _vtk_rgb(self, mesh) -> np.ndarray:
+        """VTK: the colour of each point with the shade (VTK has no shade:
+        the colours carry it)."""
+        k = np.asarray(mesh.point_data[look.SHADE], float)
+        n_pts = mesh.n_points
+        base = np.empty((n_pts, 3))
+        args = self.body_colors(mesh)
+        key = args.get("scalars")
+        if "cmap" in args and key in mesh.cell_data:
+            ids = np.asarray(mesh.cell_data[key])
+            f = np.asarray(mesh.faces).reshape(-1, 4)[:, 1:]
+            pid = np.zeros(n_pts, int)
+            pid[f.ravel()] = np.repeat(ids, 3)
+            table = np.array([QtGui.QColor(c).getRgbF()[:3]
+                              for c in args["cmap"]])
+            base[:] = table[np.clip(pid, 0, len(table) - 1)]
+        else:
+            base[:] = QtGui.QColor(args.get("color", COL_BODY)).getRgbF()[:3]
+        return np.clip(base * k[:, None] * 255.0, 0, 255).astype(np.uint8)
+
+    def _show_edges(self, mesh) -> None:
+        """The edge layers of the style: "edges" (the edges you see, or all
+        edges in «Wireframe») and "hidden" (the edges behind the surfaces,
+        faint). VTK draws the visible edges itself in the other styles
+        (show_edges of the surface, or its hidden-line pass)."""
+        style = self.style
+        if not look.has_edges(style):
+            return
+        need_vis = not self._vtk or style == "wireframe"
+        need_hidden = look.shows_hidden(style)
+        if not (need_vis or need_hidden):
+            return
+        lines = look.edges(mesh, geo.BODY)
+        if lines is None:
+            return
+        p = self.plotter
+        if need_vis:
+            if style.startswith("wireframe"):
+                colour = self.body_colors(lines)
+                if "color" in colour:
+                    colour = {"color": COL_WIRE}
+            else:
+                colour = {"color": COL_EDGE}
+            extra = {} if self._vtk else {"overlay": look.hides_lines(style)}
+            self.actors["edges"] = p.add_mesh(
+                lines, name="edges", reset_camera=False, line_width=1.0,
+                **colour, **extra)
+        if need_hidden:
+            extra = {} if self._vtk else {"xray": True}
+            a = p.add_mesh(lines, name="hidden", reset_camera=False,
+                           line_width=1.0, color=COL_HIDDEN,
+                           opacity=HIDDEN_OPACITY, **extra)
+            if self._vtk:
+                self._to_top(a)
+            self.actors["hidden"] = a
+
+    def _to_top(self, actor) -> None:
+        """VTK: move the actor to a renderer on top of the scene (layer 1,
+        with its own depth): it shows through the surfaces."""
+        try:
+            import vtk
+            p = self.plotter
+            if self._top is None:
+                top = vtk.vtkRenderer()
+                top.SetLayer(1)
+                top.InteractiveOff()
+                top.SetActiveCamera(p.renderer.GetActiveCamera())
+                rw = p.render_window
+                rw.SetNumberOfLayers(max(2, rw.GetNumberOfLayers()))
+                rw.AddRenderer(top)
+                self._top = top
+            p.renderer.RemoveActor(actor)
+            self._top.AddActor(actor)
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    def show_selected(self, mesh) -> None:
+        """Highlight the selected model: an orange, half-transparent copy a
+        little outside its surface (along the normals: two layers on the
+        same triangles flicker). None: no highlight."""
+        self._drop("selected")
+        if mesh is not None and mesh.n_cells:
+            m = mesh.copy()
+            if "Normals" not in m.point_data:
+                m = geo.display_mesh(m)
+            nrm = m.point_data.get("Normals")
+            if nrm is not None:
+                m.points = (np.asarray(m.points)
+                            + np.asarray(nrm) * (0.002 * max(m.length, 1e-12)))
+            self.actors["selected"] = self.plotter.add_mesh(
+                m, color=COL_SELECTED, opacity=0.6, smooth_shading=False,
+                show_edges=False, name="selected", reset_camera=False)
+            self.set_visible("selected", self.chk["body"].isChecked())
+        self.plotter.render()
 
     @property
     def has_model(self) -> bool:
@@ -513,7 +825,7 @@ class Viewport(QtWidgets.QWidget):
         if count:
             chk.setEnabled(True)
             chk.setText(tr("{label} {count}", label=label,
-                           count=f"{count:,}".replace(",", " ")))
+                           count=count_text(count)))
             chk.setStyleSheet(f"color:{colour}; font-weight:bold;")
             chk.setToolTip(advice)
         else:
@@ -544,3 +856,135 @@ class Viewport(QtWidgets.QWidget):
         for key in PROBLEM_LAYERS:
             self._drop(key)
             self.set_problem(key, 0)
+
+
+def shade_bar(view: Viewport, parent=None) -> QtWidgets.QProgressBar:
+    """A busy bar for the status bar of the window: it shows while `view`
+    computes the shade per vertex (View > Ambient Occlusion, Cavity) in its
+    thread. The window stays free in that time."""
+    bar = QtWidgets.QProgressBar(parent)
+    bar.setRange(0, 0)
+    bar.setMaximumWidth(120)
+    bar.setTextVisible(False)
+    bar.setToolTip("Computing the shade of the model "
+                   "(ambient occlusion, cavity)")
+    bar.hide()
+    view.shade_busy.connect(bar.setVisible)
+    return bar
+
+
+def _flag(value) -> bool:
+    """A bool of the settings: QSettings can give the text «true»."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return bool(value)
+
+
+class _WaitCursor:
+    """The wait cursor while the view draws the edges of a large model."""
+
+    def __enter__(self):
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+
+    def __exit__(self, *_exc):
+        QtWidgets.QApplication.restoreOverrideCursor()
+        return False
+
+
+class LookMenu(QtCore.QObject):
+    """The commands of the look of a Viewport in a menu of the window:
+    Visual Style (a submenu, Ctrl+4 ... Ctrl+9, the shortcuts of Autodesk
+    Fusion), Ambient Occlusion (Ctrl+Shift+A) and Cavity (Ctrl+Shift+C).
+
+    `store` keeps the choice between the sessions: an object with
+    value(key, default) and setValue(key, value), as QSettings. The keys
+    are SETTINGS. Without a store, the choice lasts until the program
+    closes. The look of the last session is set on the view at once
+    (restore), before the model shows.
+    """
+
+    SETTINGS = ("visual_style", "ambient_occlusion", "cavity")
+
+    def __init__(self, menu: QtWidgets.QMenu, view: Viewport, store=None,
+                 parent=None):
+        super().__init__(parent if parent is not None else menu)
+        self.view = view
+        self.store = store
+        self.restore()
+        vis = menu.addMenu("Visual Style")
+        vis.setToolTipsVisible(True)
+        self.menu_style = vis
+        self.group = QtGui.QActionGroup(self)
+        self.act_style: dict[str, QtGui.QAction] = {}
+        for key, text, keys, tip in look.STYLES:
+            act = vis.addAction(text)
+            act.setCheckable(True)
+            act.setChecked(key == view.style)
+            act.setShortcut(QtGui.QKeySequence(keys))
+            act.setToolTip(tip)
+            act.triggered.connect(lambda _=False, k=key: self.set_style(k))
+            self.group.addAction(act)
+            self.act_style[key] = act
+        menu.setToolTipsVisible(True)
+        self.act_ao = menu.addAction("Ambient Occlusion")
+        self.act_ao.setCheckable(True)
+        self.act_ao.setChecked(view.ao)
+        self.act_ao.setShortcut(QtGui.QKeySequence("Ctrl+Shift+A"))
+        self.act_ao.setToolTip(
+            "Make the places that the light cannot easily reach darker: "
+            "gaps, inner corners, holes. Only with a shaded style.")
+        self.act_ao.toggled.connect(lambda on: self.set_shade(ao=on))
+        self.act_cavity = menu.addAction("Cavity")
+        self.act_cavity.setCheckable(True)
+        self.act_cavity.setChecked(view.cavity)
+        self.act_cavity.setShortcut(QtGui.QKeySequence("Ctrl+Shift+C"))
+        self.act_cavity.setToolTip(
+            "Make the concave edges darker and the convex edges lighter. "
+            "Only with a shaded style.")
+        self.act_cavity.toggled.connect(lambda on: self.set_shade(cavity=on))
+
+    def _get(self, key: str, default):
+        if self.store is None:
+            return default
+        try:
+            value = self.store.value(key, default)
+        except Exception:                                   # noqa: BLE001
+            return default
+        return default if value is None else value
+
+    def _put(self, key: str, value) -> None:
+        if self.store is not None:
+            self.store.setValue(key, value)
+
+    def restore(self) -> None:
+        """Set the look of the last session on the view (no new frame)."""
+        style = str(self._get("visual_style", look.DEFAULT_STYLE))
+        self.view.style = style if style in look.STYLE_KEYS else look.DEFAULT_STYLE
+        self.view.ao = _flag(self._get("ambient_occlusion", False))
+        self.view.cavity = _flag(self._get("cavity", False))
+
+    def set_style(self, style: str) -> None:
+        """Visual Style: shaded or wireframe, with or without the edges."""
+        if style not in look.STYLE_KEYS:
+            return
+        self._put("visual_style", style)
+        act = self.act_style[style]
+        if not act.isChecked():
+            act.setChecked(True)
+        with _WaitCursor():
+            self.view.set_look(style=style)
+
+    def set_shade(self, ao: bool | None = None,
+                  cavity: bool | None = None) -> None:
+        """Ambient Occlusion, Cavity: each one on or off."""
+        for value, key, act in ((ao, "ambient_occlusion", self.act_ao),
+                                (cavity, "cavity", self.act_cavity)):
+            if value is None:
+                continue
+            self._put(key, bool(value))
+            if act.isChecked() != bool(value):
+                act.blockSignals(True)
+                act.setChecked(bool(value))
+                act.blockSignals(False)
+        with _WaitCursor():
+            self.view.set_look(ao=ao, cavity=cavity)
