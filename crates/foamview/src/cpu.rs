@@ -78,11 +78,26 @@ fn depth_ulp(z: f32) -> f32 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pass {
     Opaque,
+    // Writes the depth only, no colour.
+    Depth,
     Overlay,
     Line,
     LineOverlay,
+    // Lines without the depth test (they show through the surfaces).
+    LineXray,
     Transparent,
     Text,
+}
+
+/// The pass of a line layer.
+fn line_pass(overlay: bool, xray: bool) -> Pass {
+    if xray {
+        Pass::LineXray
+    } else if overlay {
+        Pass::LineOverlay
+    } else {
+        Pass::Line
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -137,8 +152,9 @@ enum Geom {
     Text(Vec<CGlyph>),
     // Coloured by a field (Renderer.set_scalar_triangles / set_scalar_lines).
     // vals: one per point, or one per triangle (cell); NaN already marked.
+    // shade: one factor of the colour per point (ambient occlusion, cavity).
     FieldTri { pts: Vec<[f32; 3]>, idx: Vec<[u32; 3]>, vals: Vec<f32>, cell: bool,
-               screen: bool },
+               screen: bool, shade: Option<Vec<f32>> },
     FieldSeg { segs: Vec<[f32; 6]>, vals: Vec<[f32; 2]> },
 }
 
@@ -242,6 +258,7 @@ struct STri {
     iw: [f32; 3],
     vpw: [[f32; 3]; 3], // view-space position × 1/w (perspective-correct)
     sw: [f32; 3],       // scalar × 1/w (perspective-correct)
+    kw: [f32; 3],       // shade × 1/w (perspective-correct)
     n: [f32; 3],        // face normal, view space
     bias: f32,
     bx: (i32, i32, i32, i32), // pixel bounds [x0, x1) × [y0, y1)
@@ -275,7 +292,7 @@ struct SQuad<'a> {
 enum Item<'a> {
     Tris { tris: Vec<STri>, pass: Pass, color: [f32; 4], lighting: bool, spec: f32,
            amb: f32, persp: bool, lut: Option<&'a Lut> },
-    Segs { segs: Vec<SSeg>, color: [f32; 4], lut: Option<&'a Lut> },
+    Segs { segs: Vec<SSeg>, color: [f32; 4], lut: Option<&'a Lut>, xray: bool },
     Glyphs { quads: Vec<SQuad<'a>>, color: [f32; 4], clip: (i32, i32, i32, i32) },
 }
 
@@ -290,6 +307,7 @@ struct CV {
     c: [f32; 4],
     v: [f32; 3],
     s: f32,
+    k: f32,
 }
 
 fn lerp_cv(a: CV, b: CV, t: f32) -> CV {
@@ -301,7 +319,7 @@ fn lerp_cv(a: CV, b: CV, t: f32) -> CV {
     for i in 0..3 {
         v[i] = a.v[i] + (b.v[i] - a.v[i]) * t;
     }
-    CV { c, v, s: a.s + (b.s - a.s) * t }
+    CV { c, v, s: a.s + (b.s - a.s) * t, k: a.k + (b.k - a.k) * t }
 }
 
 /// Sutherland–Hodgman against one clip-space plane: keep dist >= 0.
@@ -324,16 +342,17 @@ fn clip_poly(poly: &[CV], dist: impl Fn(&[f32; 4]) -> f32) -> Vec<CV> {
 /// `s`: the scalar at each vertex (0 without a field). `screen`: x, y are
 /// fractions of the viewport (a colour bar), at depth 0.
 #[allow(clippy::too_many_arguments)]
-fn setup_tri(view: &View, p: [[f32; 3]; 3], s: [f32; 3], screen: bool, overlay: bool,
-             clip: (i32, i32, i32, i32), out: &mut Vec<STri>) {
-    let mut poly: Vec<CV> = p.iter().zip(s)
-        .map(|(q, sv)| {
+#[allow(clippy::too_many_arguments)]
+fn setup_tri(view: &View, p: [[f32; 3]; 3], s: [f32; 3], k: [f32; 3], screen: bool,
+             overlay: bool, clip: (i32, i32, i32, i32), out: &mut Vec<STri>) {
+    let mut poly: Vec<CV> = p.iter().zip(s).zip(k)
+        .map(|((q, sv), kv)| {
             if screen {
                 return CV { c: [q[0] * 2.0 - 1.0, q[1] * 2.0 - 1.0, 0.0, 1.0],
-                            v: [q[0], q[1], 0.0], s: sv };
+                            v: [q[0], q[1], 0.0], s: sv, k: kv };
             }
             let v = mul(&view.view, *q);
-            CV { c: mul(&view.vp, *q), v: [v[0], v[1], v[2]], s: sv }
+            CV { c: mul(&view.vp, *q), v: [v[0], v[1], v[2]], s: sv, k: kv }
         })
         .collect();
     let n = cross3(sub3(poly[1].v, poly[0].v), sub3(poly[2].v, poly[0].v));
@@ -359,12 +378,12 @@ fn setup_tri(view: &View, p: [[f32; 3]; 3], s: [f32; 3], screen: bool, overlay: 
             }
         }
     }
-    let sv: Vec<(f32, f32, f32, f32, [f32; 3], f32)> = poly.iter()
+    let sv: Vec<(f32, f32, f32, f32, [f32; 3], f32, f32)> = poly.iter()
         .filter(|q| q.c[3] > 1e-20)
         .map(|q| {
             let (sx, sy, z) = view.to_screen(q.c);
             let iw = 1.0 / q.c[3];
-            (sx, sy, z, iw, [q.v[0] * iw, q.v[1] * iw, q.v[2] * iw], q.s * iw)
+            (sx, sy, z, iw, [q.v[0] * iw, q.v[1] * iw, q.v[2] * iw], q.s * iw, q.k * iw)
         })
         .collect();
     if sv.len() < 3 {
@@ -427,6 +446,7 @@ fn setup_tri(view: &View, p: [[f32; 3]; 3], s: [f32; 3], screen: bool, overlay: 
             iw: [v[0].3, v[1].3, v[2].3],
             vpw: [v[0].4, v[1].4, v[2].4],
             sw: [v[0].5, v[1].5, v[2].5],
+            kw: [v[0].6, v[1].6, v[2].6],
             n, bias, bx,
         });
     }
@@ -530,6 +550,7 @@ fn draw_item(item: &Item, col: &mut [[f32; 3]], dep: &mut [f32], fw: usize, y0: 
         Item::Tris { tris, pass, color, lighting, spec, amb, persp, lut } => {
             let blend = *pass != Pass::Opaque;
             let write = *pass != Pass::Transparent;
+            let paint = *pass != Pass::Depth;
             for t in tris {
                 let (ya, yb) = (t.bx.2.max(y0), t.bx.3.min(y1));
                 if ya >= yb {
@@ -575,13 +596,16 @@ fn draw_item(item: &Item, col: &mut [[f32; 3]], dep: &mut [f32], fw: usize, y0: 
                                 ];
                                 let qc = c[0] * t.iw[0] + c[1] * t.iw[1] + c[2] * t.iw[2];
                                 let sv = (c[0] * t.sw[0] + c[1] * t.sw[1] + c[2] * t.sw[2]) / qc;
+                                let kv = (c[0] * t.kw[0] + c[1] * t.kw[1] + c[2] * t.kw[2]) / qc;
                                 let c = l.color(sv);
-                                [c[0], c[1], c[2], color[3]]
+                                [c[0] * kv, c[1] * kv, c[2] * kv, color[3]]
                             }
                             None => *color,
                         };
-                        let c = shade(base, *lighting, *spec, *amb, t.n, vp, *persp);
-                        put(&mut col[i], c, color[3], blend);
+                        if paint {
+                            let c = shade(base, *lighting, *spec, *amb, t.n, vp, *persp);
+                            put(&mut col[i], c, color[3], blend);
+                        }
                         if write {
                             dep[i] = z;
                         }
@@ -589,7 +613,7 @@ fn draw_item(item: &Item, col: &mut [[f32; 3]], dep: &mut [f32], fw: usize, y0: 
                 }
             }
         }
-        Item::Segs { segs, color, lut } => {
+        Item::Segs { segs, color, lut, xray } => {
             let c0 = [color[0], color[1], color[2]];
             for s in segs {
                 let (ya, yb) = (s.bx.2.max(y0), s.bx.3.min(y1));
@@ -617,7 +641,7 @@ fn draw_item(item: &Item, col: &mut [[f32; 3]], dep: &mut [f32], fw: usize, y0: 
                             continue;
                         }
                         let i = row + px as usize;
-                        if z <= dep[i] {
+                        if *xray || z <= dep[i] {
                             let c = match lut {
                                 Some(l) => {
                                     let tc = if s.point { 0.0 } else {
@@ -632,7 +656,9 @@ fn draw_item(item: &Item, col: &mut [[f32; 3]], dep: &mut [f32], fw: usize, y0: 
                                 None => c0,
                             };
                             put(&mut col[i], c, color[3], true);
-                            dep[i] = z;
+                            if !*xray {
+                                dep[i] = z;
+                            }
                         }
                     }
                 }
@@ -804,8 +830,8 @@ impl CpuRenderer {
         let mut order: Vec<&Layer> = self.layers.values().filter(|l| l.visible).collect();
         order.sort_by_key(|l| l.order);
         let mut items: Vec<Item> = Vec::new();
-        for pass in [Pass::Opaque, Pass::Overlay, Pass::Line, Pass::LineOverlay,
-                     Pass::Transparent, Pass::Text] {
+        for pass in [Pass::Opaque, Pass::Depth, Pass::Overlay, Pass::LineXray, Pass::Line,
+                     Pass::LineOverlay, Pass::Transparent, Pass::Text] {
             for l in order.iter().filter(|l| l.pass == pass) {
                 match &l.geom {
                     Geom::Tri { pts, idx } => {
@@ -813,7 +839,8 @@ impl CpuRenderer {
                         let tris: Vec<STri> = idx.par_iter()
                             .fold(Vec::new, |mut acc, t| {
                                 let p = [pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize]];
-                                setup_tri(&main, p, [0.0; 3], false, overlay, full, &mut acc);
+                                setup_tri(&main, p, [0.0; 3], [1.0; 3], false, overlay, full,
+                                          &mut acc);
                                 acc
                             })
                             .reduce(Vec::new, |mut a, mut b| { a.append(&mut b); a });
@@ -821,7 +848,7 @@ impl CpuRenderer {
                                                 spec: l.specular, amb: 0.0, persp: perspective,
                                                 lut: None });
                     }
-                    Geom::FieldTri { pts, idx, vals, cell, screen } => {
+                    Geom::FieldTri { pts, idx, vals, cell, screen, shade } => {
                         let overlay = pass == Pass::Overlay;
                         let tris: Vec<STri> = idx.par_iter().enumerate()
                             .fold(Vec::new, |mut acc, (k, t)| {
@@ -829,7 +856,12 @@ impl CpuRenderer {
                                 let s = if *cell { [vals[k]; 3] } else {
                                     [vals[t[0] as usize], vals[t[1] as usize], vals[t[2] as usize]]
                                 };
-                                setup_tri(&main, p, s, *screen, overlay, full, &mut acc);
+                                let k = match shade {
+                                    Some(h) => [h[t[0] as usize], h[t[1] as usize],
+                                                h[t[2] as usize]],
+                                    None => [1.0; 3],
+                                };
+                                setup_tri(&main, p, s, k, *screen, overlay, full, &mut acc);
                                 acc
                             })
                             .reduce(Vec::new, |mut a, mut b| { a.append(&mut b); a });
@@ -842,14 +874,16 @@ impl CpuRenderer {
                         let ov = pass == Pass::LineOverlay;
                         let s: Vec<SSeg> = segs.par_iter()
                             .filter_map(|s| setup_seg(&main, s, [0.0; 2], w, ov, full)).collect();
-                        items.push(Item::Segs { segs: s, color: l.color, lut: None });
+                        items.push(Item::Segs { segs: s, color: l.color, lut: None,
+                                                xray: pass == Pass::LineXray });
                     }
                     Geom::FieldSeg { segs, vals } => {
                         let w = l.width * ss as f32;
                         let ov = pass == Pass::LineOverlay;
                         let s: Vec<SSeg> = segs.par_iter().zip(vals.par_iter())
                             .filter_map(|(s, v)| setup_seg(&main, s, *v, w, ov, full)).collect();
-                        items.push(Item::Segs { segs: s, color: l.color, lut: l.lut.as_ref() });
+                        items.push(Item::Segs { segs: s, color: l.color, lut: l.lut.as_ref(),
+                                                xray: pass == Pass::LineXray });
                     }
                     Geom::Text(g) => {
                         items.push(Item::Glyphs { quads: self.quads(&main, g), color: l.color,
@@ -870,7 +904,7 @@ impl CpuRenderer {
                 for a in &self.triad {
                     let segs: Vec<SSeg> = setup_seg(&tv, &a.seg, [0.0; 2], a.width * s, false,
                                                     clip).into_iter().collect();
-                    items.push(Item::Segs { segs, color: a.color, lut: None });
+                    items.push(Item::Segs { segs, color: a.color, lut: None, xray: false });
                     items.push(Item::Glyphs { quads: self.quads(&tv, &a.glyphs), color: a.color,
                                               clip });
                 }
@@ -1010,6 +1044,7 @@ impl CpuRenderer {
         let pass = match mode {
             "overlay" => Pass::Overlay,
             "transparent" => Pass::Transparent,
+            "depth" => Pass::Depth,
             _ => Pass::Opaque,
         };
         self.put_layer(name, Geom::Tri { pts, idx }, pass,
@@ -1017,9 +1052,11 @@ impl CpuRenderer {
         Ok(())
     }
 
-    #[pyo3(signature = (name, segments, color, width=1.0, overlay=false))]
+    #[pyo3(signature = (name, segments, color, width=1.0, overlay=false, xray=false))]
+    #[allow(clippy::too_many_arguments)]
     fn set_lines(&mut self, name: &str, segments: PyReadonlyArray2<'_, f32>,
-                 color: (f32, f32, f32, f32), width: f32, overlay: bool) -> PyResult<()> {
+                 color: (f32, f32, f32, f32), width: f32, overlay: bool,
+                 xray: bool) -> PyResult<()> {
         let s = segments.as_array();
         if s.ncols() != 6 {
             return Err(PyValueError::new_err("segments (M,6)"));
@@ -1030,7 +1067,7 @@ impl CpuRenderer {
             self.remove(name);
             return Ok(());
         }
-        self.put_layer(name, Geom::Seg(v), if overlay { Pass::LineOverlay } else { Pass::Line },
+        self.put_layer(name, Geom::Seg(v), line_pass(overlay, xray),
                        [color.0, color.1, color.2, color.3], false, 0.0,
                        (width * self.scale).max(1.0));
         Ok(())
@@ -1073,14 +1110,15 @@ impl CpuRenderer {
     /// the CPU always shades flat.
     #[pyo3(signature = (name, points, tris, scalars, lut, clim, cell=false, normals=None,
                         opacity=1.0, nan_color=(0.66, 0.66, 0.66, 1.0), mode="opaque",
-                        lighting=true, specular=0.0, screen=false, ambient=0.0))]
+                        lighting=true, specular=0.0, screen=false, ambient=0.0, shade=None))]
     #[allow(clippy::too_many_arguments, unused_variables)]
     fn set_scalar_triangles(&mut self, name: &str, points: PyReadonlyArray2<'_, f32>,
                             tris: PyReadonlyArray2<'_, u32>, scalars: PyReadonlyArray1<'_, f32>,
                             lut: PyReadonlyArray2<'_, f32>, clim: (f32, f32), cell: bool,
                             normals: Option<PyReadonlyArray2<'_, f32>>, opacity: f32,
                             nan_color: (f32, f32, f32, f32), mode: &str, lighting: bool,
-                            specular: f32, screen: bool, ambient: f32) -> PyResult<()> {
+                            specular: f32, screen: bool, ambient: f32,
+                            shade: Option<PyReadonlyArray1<'_, f32>>) -> PyResult<()> {
         let p = points.as_array();
         let t = tris.as_array();
         if p.ncols() != 3 || t.ncols() != 3 {
@@ -1101,13 +1139,18 @@ impl CpuRenderer {
             self.remove(name);
             return Ok(());
         }
+        let shade: Option<Vec<f32>> = shade.map(|a| a.as_array().iter().copied().collect());
+        if shade.as_ref().is_some_and(|h| h.len() != pts.len()) {
+            return Err(PyValueError::new_err("shade: one value per point"));
+        }
         let l = Lut::new(&lut.as_array(), clim, nan_color)?;
         let pass = match mode {
             "overlay" => Pass::Overlay,
             "transparent" => Pass::Transparent,
+            "depth" => Pass::Depth,
             _ => Pass::Opaque,
         };
-        self.put_layer(name, Geom::FieldTri { pts, idx, vals, cell, screen }, pass,
+        self.put_layer(name, Geom::FieldTri { pts, idx, vals, cell, screen, shade }, pass,
                        [1.0, 1.0, 1.0, opacity], lighting, specular, 0.0);
         if let Some(layer) = self.layers.get_mut(name) {
             layer.lut = Some(l);
@@ -1118,12 +1161,12 @@ impl CpuRenderer {
 
     /// The same as Renderer.set_scalar_lines.
     #[pyo3(signature = (name, segments, scalars, lut, clim, width=1.0, overlay=false,
-                        opacity=1.0, nan_color=(0.66, 0.66, 0.66, 1.0)))]
+                        opacity=1.0, nan_color=(0.66, 0.66, 0.66, 1.0), xray=false))]
     #[allow(clippy::too_many_arguments)]
     fn set_scalar_lines(&mut self, name: &str, segments: PyReadonlyArray2<'_, f32>,
                         scalars: PyReadonlyArray1<'_, f32>, lut: PyReadonlyArray2<'_, f32>,
                         clim: (f32, f32), width: f32, overlay: bool, opacity: f32,
-                        nan_color: (f32, f32, f32, f32)) -> PyResult<()> {
+                        nan_color: (f32, f32, f32, f32), xray: bool) -> PyResult<()> {
         let s = segments.as_array();
         if s.ncols() != 6 {
             return Err(PyValueError::new_err("segments (M,6)"));
@@ -1136,8 +1179,7 @@ impl CpuRenderer {
         }
         let vals = Self::pairs(scalars.as_array().iter().copied().collect(), segs.len())?;
         let l = Lut::new(&lut.as_array(), clim, nan_color)?;
-        self.put_layer(name, Geom::FieldSeg { segs, vals },
-                       if overlay { Pass::LineOverlay } else { Pass::Line },
+        self.put_layer(name, Geom::FieldSeg { segs, vals }, line_pass(overlay, xray),
                        [1.0, 1.0, 1.0, opacity], false, 0.0, (width * self.scale).max(1.0));
         if let Some(layer) = self.layers.get_mut(name) {
             layer.lut = Some(l);

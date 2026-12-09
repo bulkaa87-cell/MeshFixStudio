@@ -1047,7 +1047,9 @@ class Format:
     unit: None = the file keeps no unit; "mm" / "m" = the writer always
     writes this unit. bodies: the file keeps several bodies. stl_safe: the
     file has float32 coordinates, the writer needs the step
-    stl_safe_output first."""
+    stl_safe_output first. joins: a reader joins equal points of all
+    bodies (STL keeps no point index): the step then works on all bodies
+    at once."""
     key: str
     label: str
     suffix: str
@@ -1056,13 +1058,14 @@ class Format:
     unit: str | None = None
     bodies: bool = False
     stl_safe: bool = False
+    joins: bool = False
 
 
 FORMATS = {f.key: f for f in (
     Format("stl", "STL binary", ".stl", read_stl, write_stl_binary,
-           stl_safe=True),
+           stl_safe=True, joins=True),
     Format("stl_ascii", "STL ASCII", ".stl", read_stl, write_stl_ascii,
-           bodies=True, stl_safe=True),
+           bodies=True, stl_safe=True, joins=True),
     Format("3mf", "3MF", ".3mf", read_3mf, write_3mf, unit="mm",
            bodies=True),
     Format("obj", "OBJ", ".obj", read_obj, write_obj, bodies=True),

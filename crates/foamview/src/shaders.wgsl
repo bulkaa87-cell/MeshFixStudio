@@ -26,6 +26,9 @@ struct Layer {
     scal: vec4<f32>,
     // The colour of a value that is not a number (lib.rs puts 3e38 there).
     nan: vec4<f32>,
+    // x: 1 = the vertices have a shade (location 3), a factor of the colour
+    // (ambient occlusion, cavity).
+    extra: vec4<f32>,
     lut: array<vec4<f32>, 256>,
 };
 
@@ -107,11 +110,12 @@ struct ScalOut {
     @location(0) vpos: vec3<f32>,
     @location(1) nrm: vec3<f32>,
     @location(2) s: f32,
+    @location(3) k: f32,
 };
 
 @vertex
 fn vs_scalar(@location(0) p: vec3<f32>, @location(1) s: f32,
-             @location(2) n: vec3<f32>) -> ScalOut {
+             @location(2) n: vec3<f32>, @location(3) k: f32) -> ScalOut {
     var o: ScalOut;
     let world = g.view_proj * vec4<f32>(p, 1.0);
     // A colour bar: x, y are fractions of the viewport; depth 0 puts it in
@@ -121,12 +125,13 @@ fn vs_scalar(@location(0) p: vec3<f32>, @location(1) s: f32,
     o.vpos = (g.view * vec4<f32>(p, 1.0)).xyz;
     o.nrm = (g.view * vec4<f32>(n, 0.0)).xyz;
     o.s = s;
+    o.k = select(1.0, k, layer.extra.x > 0.5);
     return o;
 }
 
 @fragment
 fn fs_scalar(i: ScalOut) -> @location(0) vec4<f32> {
-    let base = lut_color(i.s).rgb;
+    let base = lut_color(i.s).rgb * i.k;
     if (layer.params.x < 0.5) {
         return finish(vec4<f32>(base, layer.color.a));
     }

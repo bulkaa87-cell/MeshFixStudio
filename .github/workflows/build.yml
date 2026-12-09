@@ -33,6 +33,11 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      # A tag: RELEASE_NOTES.md must have the section of its version (the
+      # text of the release), else stop before the long jobs.
+      - name: Release notes of the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python3 tools/release_notes.py --check "${GITHUB_REF_NAME#v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release -p meshfix --no-default-features
@@ -235,7 +240,9 @@ jobs:
           find artifacts -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.whl' \) -exec cp {} release/ \;
           ls -l release
           (cd release && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
-          cp RELEASE_NOTES.md notes.md
+          # Only the «What is new» section of this version: the notes of
+          # the older versions stay in RELEASE_NOTES.md (a link to it).
+          python3 tools/release_notes.py "${GITHUB_REF_NAME#v}" > notes.md
           missing=""
           ls release/*windows-x64-setup.exe >/dev/null 2>&1 || missing="$missing Windows x64,"
           ls release/*macos-arm64.dmg >/dev/null 2>&1 || missing="$missing macOS arm64,"

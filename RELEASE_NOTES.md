@@ -3,6 +3,34 @@ VTK): open a mesh, see its problems in 3D, repair it, and export it.
 
 The program does not need Python.
 
+## What is new in 0.4.10
+
+- Export Each Body: a new button and File > Export Each Body. Select a
+  format, then a folder. Each checked body goes to a file of its own, with
+  the name of the body (after a change of the model: <name>_repaired). It
+  replaces the check box «A file for each body». «Export…» still writes
+  all checked bodies to one file.
+- Bodies that touch, in one STL file: a reader joins the equal points of
+  all bodies. Thus the edges where two bodies touch had four faces in the
+  file. The export check then showed non-manifold edges (for example
+  0 → 1,270 on an assembly of 57 bodies). The step «STL-safe output» now
+  also moves these points apart, by about 0.001 mm, also where the bodies
+  cut into each other. This is also correct for an ASCII STL with a
+  `solid` block for each body.
+- Export Each Body writes and checks the files in the background, with a
+  percent bar.
+- The page of a release shows only the changes of its version.
+  RELEASE_NOTES.md keeps the changes of all versions.
+- View > Visual Style: six styles, as in Autodesk Fusion (Ctrl+4 ...
+  Ctrl+9): shaded or wireframe, with all edges of the triangles, with only
+  the edges that you can see, or with the edges behind the surfaces shown
+  faintly. In a wireframe, each body has its colour.
+- View > Ambient Occlusion and View > Cavity: two separate settings on top
+  of a shaded style. Ambient occlusion makes gaps, inner corners and holes
+  darker. Cavity makes concave edges darker and convex edges lighter. The
+  program computes them in the background, with a bar. It works on each
+  level of the 3D view (GPU, software adapter, VTK, CPU).
+
 ## What is new in 0.4.9
 
 - The meshfix repair removes thin closed shells that lie on the surface of
@@ -15,6 +43,7 @@ The program does not need Python.
 - New, optional: a local remesh of the faces that the repair made. It makes
   their triangles more regular and keeps them on the surface. It is off by
   default. To try it, set the environment variable MESHFIX_LOCAL_REMESH=1.
+
 ## What is new in 0.4.8
 
 - The meshfix repair no longer makes a fan of long, flat triangles where

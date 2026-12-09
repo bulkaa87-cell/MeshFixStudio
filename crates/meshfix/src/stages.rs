@@ -1841,6 +1841,23 @@ pub(crate) fn undo_crossing_ops(
     flips: &[(usize, usize, [u32; 3], [u32; 3])],
     moves: &[(u32, Vec3)],
 ) -> (usize, usize) {
+    undo_crossing_ops_in(mesh, remap, cols, flips, moves, None)
+}
+
+/// As `undo_crossing_ops`. `body` gives the body of each vertex, for a mesh
+/// of several bodies that one file keeps as one (an assembly in a binary
+/// STL). Then only a crossing of two faces of the same body counts. The
+/// bodies of an assembly touch or cut into each other: a move of some
+/// float32 steps can make a face cross a face of the other body, and that
+/// does not change the counts of the file.
+pub(crate) fn undo_crossing_ops_in(
+    mesh: &mut Mesh,
+    remap: &mut [u32],
+    cols: &[(u32, u32, Vec3)],
+    flips: &[(usize, usize, [u32; 3], [u32; 3])],
+    moves: &[(u32, Vec3)],
+    body: Option<&[u32]>,
+) -> (usize, usize) {
     if (cols.is_empty() && flips.is_empty() && moves.is_empty()) || std::env::var_os("MESHFIX_NO_CROSS_CHECK").is_some() {
         return (0, 0);
     }
@@ -1884,6 +1901,13 @@ pub(crate) fn undo_crossing_ops(
     let mut bad_v = vec![false; nv];
     let mut bad_f = vec![false; mesh.triangles.len()];
     for (f, g) in pairs {
+        if let Some(b) = body {
+            // The three vertices of a face are in one body.
+            let (tf, tg) = (trial.triangles[f as usize], trial.triangles[g as usize]);
+            if b[tf[0] as usize] != b[tg[0] as usize] {
+                continue;
+            }
+        }
         for h in [f, g] {
             bad_f[old_of[h as usize]] = true;
             for &x in &trial.triangles[h as usize] {

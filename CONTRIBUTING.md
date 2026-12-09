@@ -80,6 +80,19 @@ Each load and each download MUST show a progress bar (rule of the owner,
 - Tests set `NO_UPDATE_CHECK=1` (`tests/_isolate.py`). `tests/test_update.py`
   uses a local HTTP server (`UPDATE_API_URL`).
 
+## Release notes
+
+- `RELEASE_NOTES.md` keeps the changes of all versions. For a new version,
+  add the section `## What is new in X.Y.Z` above the section of the
+  previous version.
+- The page of a release shows only the section of its own version
+  (`tools/release_notes.py`), with the text before the first section and
+  the other sections (Download, First start, ...). It does not repeat the
+  notes of the older versions.
+- CI stops a tag `vX.Y.Z` in its first job when the section of X.Y.Z is
+  missing. Examine the text first:
+  `python tools/release_notes.py X.Y.Z`.
+
 ## Tests
 
 Run these before a pull request:

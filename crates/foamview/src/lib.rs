@@ -6,8 +6,11 @@
 //! (fs_view3d) and the picture on screen are the same numbers.
 //!
 //! Layers, drawn in this order:
-//!   background gradient → opaque surfaces → overlay surfaces (problem marks
-//!   that lie ON the body: depth bias, so they do not flicker) → lines
+//!   background gradient → opaque surfaces → depth-only surfaces (they hide
+//!   the lines behind them, but have no colour: wireframe without hidden
+//!   edges) → overlay surfaces (problem marks
+//!   that lie ON the body: depth bias, so they do not flicker) → x-ray lines
+//!   (no depth test: the hidden edges) → lines
 //!   (screen-space quads: any width, unlike 1-px GPU lines) → transparent
 //!   surfaces → text (world- or pixel-anchored) → axes triad in a corner.
 //!
@@ -22,6 +25,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use wgpu::util::DeviceExt;
 
+mod ao;
 mod cpu;
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -55,12 +59,16 @@ struct LayerU {
     // fractions (colour bar).
     scal: [f32; 4],
     nan: [f32; 4],
+    // x: 1 = the vertices have a shade (location 3): a factor of the colour
+    // (ambient occlusion, cavity).
+    extra: [f32; 4],
     lut: [[f32; 4]; LUT_N],
 }
 
 /// The uniform of a layer without a field (one colour).
 fn lu(color: [f32; 4], params: [f32; 4]) -> LayerU {
-    LayerU { color, params, scal: [0.0, 1.0, 1.0, 0.0], nan: [0.0; 4], lut: [[0.0; 4]; LUT_N] }
+    LayerU { color, params, scal: [0.0, 1.0, 1.0, 0.0], nan: [0.0; 4], extra: [0.0; 4],
+             lut: [[0.0; 4]; LUT_N] }
 }
 
 #[repr(C)]
@@ -74,10 +82,14 @@ struct Glyph {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pass {
     Opaque,
+    // Writes the depth only, no colour.
+    Depth,
     Overlay,
     Transparent,
     Line,
     LineOverlay,
+    // Lines without the depth test (they show through the surfaces).
+    LineXray,
     Text,
 }
 
@@ -99,13 +111,15 @@ enum Geom {
 ///    the triangle, in parts of whole triangles that fit the buffer limit.
 enum STri {
     Indexed { vbuf: wgpu::Buffer, sbuf: wgpu::Buffer, nbuf: Option<wgpu::Buffer>,
-              parts: Vec<(wgpu::Buffer, u32)>, n_points: usize },
+              kbuf: Option<wgpu::Buffer>, parts: Vec<(wgpu::Buffer, u32)>, n_points: usize },
     Flat { parts: Vec<FlatPart>, n_tris: usize },
 }
 
 struct FlatPart {
     vbuf: wgpu::Buffer,
     sbuf: wgpu::Buffer,
+    // The shade of each vertex (3 per triangle), if the layer has one.
+    kbuf: Option<wgpu::Buffer>,
     first: usize,         // first triangle of this part
     tris: usize,
 }
@@ -173,12 +187,16 @@ struct Pipelines {
     transparent: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
     line_overlay: wgpu::RenderPipeline,
+    line_xray: wgpu::RenderPipeline,
+    depth: wgpu::RenderPipeline,
     text: wgpu::RenderPipeline,
     s_opaque: wgpu::RenderPipeline,
     s_overlay: wgpu::RenderPipeline,
     s_transparent: wgpu::RenderPipeline,
     s_line: wgpu::RenderPipeline,
     s_line_overlay: wgpu::RenderPipeline,
+    s_line_xray: wgpu::RenderPipeline,
+    s_depth: wgpu::RenderPipeline,
 }
 
 struct Targets {
@@ -303,10 +321,22 @@ fn make_targets(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32
     Targets { w, h, msaa, depth, off, off_view }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule,
             format: wgpu::TextureFormat, samples: u32, vs: &str, fs: &str,
             buffers: &[Option<wgpu::VertexBufferLayout>], blend: bool, depth_write: bool,
             compare: wgpu::CompareFunction, bias: bool) -> wgpu::RenderPipeline {
+    pipeline_mask(device, layout, module, format, samples, vs, fs, buffers, blend, depth_write,
+                  compare, bias, wgpu::ColorWrites::ALL)
+}
+
+/// `pipeline` with a colour write mask (NONE: a depth-only pass).
+#[allow(clippy::too_many_arguments)]
+fn pipeline_mask(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
+                 module: &wgpu::ShaderModule, format: wgpu::TextureFormat, samples: u32,
+                 vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>], blend: bool,
+                 depth_write: bool, compare: wgpu::CompareFunction, bias: bool,
+                 write_mask: wgpu::ColorWrites) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(vs),
         layout: Some(layout),
@@ -335,7 +365,7 @@ fn pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu:
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask,
             })],
         }),
         multiview_mask: None,
@@ -576,8 +606,8 @@ impl Renderer {
             rp.draw(0..3, 0..1);
             let mut order: Vec<&Layer> = self.layers.values().filter(|l| l.visible).collect();
             order.sort_by_key(|l| l.order);
-            for pass in [Pass::Opaque, Pass::Overlay, Pass::Line, Pass::LineOverlay,
-                         Pass::Transparent, Pass::Text] {
+            for pass in [Pass::Opaque, Pass::Depth, Pass::Overlay, Pass::LineXray, Pass::Line,
+                         Pass::LineOverlay, Pass::Transparent, Pass::Text] {
                 for l in order.iter().filter(|l| l.pass == pass) {
                     draw_layer(&mut rp, &self.pipes, l);
                 }
@@ -647,6 +677,17 @@ impl Renderer {
     }
 }
 
+/// The pass of a line layer.
+fn line_pass(overlay: bool, xray: bool) -> Pass {
+    if xray {
+        Pass::LineXray
+    } else if overlay {
+        Pass::LineOverlay
+    } else {
+        Pass::Line
+    }
+}
+
 fn draw_layer<'a>(rp: &mut wgpu::RenderPass<'a>, p: &'a Pipelines, l: &'a Layer) {
     rp.set_bind_group(1, &l.bind, &[0]);
     match &l.geom {
@@ -654,6 +695,7 @@ fn draw_layer<'a>(rp: &mut wgpu::RenderPass<'a>, p: &'a Pipelines, l: &'a Layer)
             rp.set_pipeline(match l.pass {
                 Pass::Overlay => &p.overlay,
                 Pass::Transparent => &p.transparent,
+                Pass::Depth => &p.depth,
                 _ => &p.opaque,
             });
             rp.set_vertex_buffer(0, vbuf.slice(..));
@@ -661,7 +703,11 @@ fn draw_layer<'a>(rp: &mut wgpu::RenderPass<'a>, p: &'a Pipelines, l: &'a Layer)
             rp.draw_indexed(0..*count, 0, 0..1);
         }
         Geom::Seg { buf, count } => {
-            rp.set_pipeline(if l.pass == Pass::LineOverlay { &p.line_overlay } else { &p.line });
+            rp.set_pipeline(match l.pass {
+                Pass::LineOverlay => &p.line_overlay,
+                Pass::LineXray => &p.line_xray,
+                _ => &p.line,
+            });
             rp.set_vertex_buffer(0, buf.slice(..));
             rp.draw(0..6, 0..*count);
         }
@@ -674,12 +720,14 @@ fn draw_layer<'a>(rp: &mut wgpu::RenderPass<'a>, p: &'a Pipelines, l: &'a Layer)
             rp.set_pipeline(match l.pass {
                 Pass::Overlay => &p.s_overlay,
                 Pass::Transparent => &p.s_transparent,
+                Pass::Depth => &p.s_depth,
                 _ => &p.s_opaque,
             });
             match st {
-                STri::Indexed { vbuf, sbuf, nbuf, parts, .. } => {
+                STri::Indexed { vbuf, sbuf, nbuf, kbuf, parts, .. } => {
                     rp.set_vertex_buffer(0, vbuf.slice(..));
                     rp.set_vertex_buffer(1, sbuf.slice(..));
+                    rp.set_vertex_buffer(3, kbuf.as_ref().unwrap_or(sbuf).slice(..));
                     // Without normals the slot gets the positions again
                     // (the shader then uses the face normal).
                     rp.set_vertex_buffer(2, nbuf.as_ref().unwrap_or(vbuf).slice(..));
@@ -693,13 +741,18 @@ fn draw_layer<'a>(rp: &mut wgpu::RenderPass<'a>, p: &'a Pipelines, l: &'a Layer)
                         rp.set_vertex_buffer(0, part.vbuf.slice(..));
                         rp.set_vertex_buffer(1, part.sbuf.slice(..));
                         rp.set_vertex_buffer(2, part.vbuf.slice(..));
+                        rp.set_vertex_buffer(3, part.kbuf.as_ref().unwrap_or(&part.sbuf).slice(..));
                         rp.draw(0..(part.tris * 3) as u32, 0..1);
                     }
                 }
             }
         }
         Geom::SSeg { buf, sbuf, count } => {
-            rp.set_pipeline(if l.pass == Pass::LineOverlay { &p.s_line_overlay } else { &p.s_line });
+            rp.set_pipeline(match l.pass {
+                Pass::LineOverlay => &p.s_line_overlay,
+                Pass::LineXray => &p.s_line_xray,
+                _ => &p.s_line,
+            });
             rp.set_vertex_buffer(0, buf.slice(..));
             rp.set_vertex_buffer(1, sbuf.slice(..));
             rp.draw(0..6, 0..*count);
@@ -912,6 +965,11 @@ impl Renderer {
                 array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![2 => Float32x3],
             }),
+            // The shade (extra.x = 1); else the scalars again, not used.
+            Some(wgpu::VertexBufferLayout {
+                array_stride: 4, step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![3 => Float32],
+            }),
         ];
         let sseg = [
             Some(wgpu::VertexBufferLayout {
@@ -949,6 +1007,16 @@ impl Renderer {
                                    &seg, true, true, C::LessEqual, true),
             text: pipeline(&device, &layout, &module, format, samples, "vs_text", "fs_text", &glyph,
                            true, false, C::Always, false),
+            line_xray: pipeline(&device, &layout, &module, format, samples, "vs_line", "fs_line",
+                                &seg, true, false, C::Always, false),
+            s_line_xray: pipeline(&device, &layout, &module, format, samples, "vs_sline",
+                                  "fs_sline", &sseg, true, false, C::Always, false),
+            depth: pipeline_mask(&device, &layout, &module, format, samples, "vs_surface",
+                                 "fs_surface", &pos, false, true, C::Less, false,
+                                 wgpu::ColorWrites::empty()),
+            s_depth: pipeline_mask(&device, &layout, &module, format, samples, "vs_scalar",
+                                   "fs_scalar", &spos, false, true, C::Less, false,
+                                   wgpu::ColorWrites::empty()),
         };
         let zero = Globals { view_proj: [[0.0; 4]; 4], view: [[0.0; 4]; 4], viewport: [1.0; 4],
                              bg_top: [0.0; 4], bg_bottom: [0.0; 4] };
@@ -1054,7 +1122,8 @@ impl Renderer {
     }
 
     /// Triangles: points (N,3) float32, tris (M,3) uint32.
-    /// mode: "opaque" | "overlay" (on a surface, depth bias) | "transparent".
+    /// mode: "opaque" | "overlay" (on a surface, depth bias) | "transparent"
+    /// | "depth" (only the depth, no colour: it hides the lines behind it).
     #[pyo3(signature = (name, points, tris, color, mode="opaque", lighting=true, specular=0.3))]
     #[allow(clippy::too_many_arguments)]
     fn set_triangles(&mut self, name: &str, points: PyReadonlyArray2<'_, f32>,
@@ -1084,6 +1153,7 @@ impl Renderer {
         let pass = match mode {
             "overlay" => Pass::Overlay,
             "transparent" => Pass::Transparent,
+            "depth" => Pass::Depth,
             _ => Pass::Opaque,
         };
         self.put(name, Geom::Tri { vbuf, ibuf, count: tv.len() as u32 }, pass,
@@ -1092,9 +1162,12 @@ impl Renderer {
     }
 
     /// Line segments: (M,6) float32 — x0 y0 z0 x1 y1 z1 per row.
-    #[pyo3(signature = (name, segments, color, width=1.0, overlay=false))]
+    /// `xray`: no depth test, the lines show through the surfaces.
+    #[pyo3(signature = (name, segments, color, width=1.0, overlay=false, xray=false))]
+    #[allow(clippy::too_many_arguments)]
     fn set_lines(&mut self, name: &str, segments: PyReadonlyArray2<'_, f32>,
-                 color: (f32, f32, f32, f32), width: f32, overlay: bool) -> PyResult<()> {
+                 color: (f32, f32, f32, f32), width: f32, overlay: bool,
+                 xray: bool) -> PyResult<()> {
         let s = segments.as_array();
         if s.ncols() != 6 {
             return Err(PyValueError::new_err("segments (M,6)"));
@@ -1107,8 +1180,7 @@ impl Renderer {
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(name), contents: bytemuck::cast_slice(&v), usage: wgpu::BufferUsages::VERTEX,
         });
-        self.put(name, Geom::Seg { buf, count: s.nrows() as u32 },
-                 if overlay { Pass::LineOverlay } else { Pass::Line },
+        self.put(name, Geom::Seg { buf, count: s.nrows() as u32 }, line_pass(overlay, xray),
                  lu(rgba(color), [0.0, 0.0, (width * self.scale).max(1.0), 0.0]));
         Ok(())
     }
@@ -1170,14 +1242,15 @@ impl Renderer {
     /// surfaces).
     #[pyo3(signature = (name, points, tris, scalars, lut, clim, cell=false, normals=None,
                         opacity=1.0, nan_color=(0.66, 0.66, 0.66, 1.0), mode="opaque",
-                        lighting=true, specular=0.0, screen=false, ambient=0.0))]
+                        lighting=true, specular=0.0, screen=false, ambient=0.0, shade=None))]
     #[allow(clippy::too_many_arguments)]
     fn set_scalar_triangles(&mut self, name: &str, points: PyReadonlyArray2<'_, f32>,
                             tris: PyReadonlyArray2<'_, u32>, scalars: PyReadonlyArray1<'_, f32>,
                             lut: PyReadonlyArray2<'_, f32>, clim: (f32, f32), cell: bool,
                             normals: Option<PyReadonlyArray2<'_, f32>>, opacity: f32,
                             nan_color: (f32, f32, f32, f32), mode: &str, lighting: bool,
-                            specular: f32, screen: bool, ambient: f32) -> PyResult<()> {
+                            specular: f32, screen: bool, ambient: f32,
+                            shade: Option<PyReadonlyArray1<'_, f32>>) -> PyResult<()> {
         self.check()?;
         let p = points.as_array();
         let t = tris.as_array();
@@ -1209,9 +1282,23 @@ impl Renderer {
             }
             _ => None,
         };
+        // The shade: one factor per point (ambient occlusion, cavity).
+        let kv: Option<Vec<f32>> = match &shade {
+            Some(a) => {
+                let a = a.as_array();
+                if a.len() != n {
+                    return Err(PyValueError::new_err("shade: one value per point"));
+                }
+                Some(a.iter().copied().collect())
+            }
+            None => None,
+        };
         let params = [if lighting { 1.0 } else { 0.0 }, specular, ambient.clamp(0.0, 1.0),
                       if nv.is_some() { 1.0 } else { 0.0 }];
-        let u = scalar_uniform(&lut.as_array(), clim, opacity, nan_color, params, screen)?;
+        let mut u = scalar_uniform(&lut.as_array(), clim, opacity, nan_color, params, screen)?;
+        if kv.is_some() {
+            u.extra[0] = 1.0;
+        }
         let maxb = self.max_buffer() as usize;
         let geom = if !cell {
             if n * 12 > maxb {
@@ -1222,6 +1309,7 @@ impl Renderer {
             let vbuf = self.vbuf(name, &pv, false);
             let sbuf = self.vbuf(name, &marked(sv.into_iter()), true);
             let nbuf = nv.map(|v| self.vbuf(name, &v, false));
+            let kbuf = kv.as_ref().map(|v| self.vbuf(name, v, false));
             let tv: Vec<u32> = t.iter().copied().collect();
             let parts = tv.chunks((maxb / 12).max(1) * 3).map(|c| {
                 (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1229,7 +1317,7 @@ impl Renderer {
                     usage: wgpu::BufferUsages::INDEX,
                 }), c.len() as u32)
             }).collect();
-            STri::Indexed { vbuf, sbuf, nbuf, parts, n_points: n }
+            STri::Indexed { vbuf, sbuf, nbuf, kbuf, parts, n_points: n }
         } else {
             // Three own vertices per triangle: 36 bytes of positions each.
             let per_part = (maxb / 36).max(1);
@@ -1245,8 +1333,14 @@ impl Renderer {
                     }
                 }
                 let s3 = marked(sv[first..first + k].iter().flat_map(|&x| [x, x, x]));
+                let kbuf = kv.as_ref().map(|kv| {
+                    let k3: Vec<f32> = (first..first + k)
+                        .flat_map(|tri| (0..3).map(move |c| (tri, c)))
+                        .map(|(tri, c)| kv[t[[tri, c]] as usize]).collect();
+                    self.vbuf(name, &k3, false)
+                });
                 parts.push(FlatPart { vbuf: self.vbuf(name, &pos, false),
-                                      sbuf: self.vbuf(name, &s3, true), first, tris: k });
+                                      sbuf: self.vbuf(name, &s3, true), kbuf, first, tris: k });
                 first += k;
             }
             STri::Flat { parts, n_tris: m }
@@ -1254,6 +1348,7 @@ impl Renderer {
         let pass = match mode {
             "overlay" => Pass::Overlay,
             "transparent" => Pass::Transparent,
+            "depth" => Pass::Depth,
             _ => Pass::Opaque,
         };
         self.put(name, Geom::STri(geom), pass, u);
@@ -1263,12 +1358,12 @@ impl Renderer {
     /// Segments coloured by a field: (M,6) float32 as in set_lines; scalars
     /// 2M values (the two ends of each segment) or M (one per segment).
     #[pyo3(signature = (name, segments, scalars, lut, clim, width=1.0, overlay=false,
-                        opacity=1.0, nan_color=(0.66, 0.66, 0.66, 1.0)))]
+                        opacity=1.0, nan_color=(0.66, 0.66, 0.66, 1.0), xray=false))]
     #[allow(clippy::too_many_arguments)]
     fn set_scalar_lines(&mut self, name: &str, segments: PyReadonlyArray2<'_, f32>,
                         scalars: PyReadonlyArray1<'_, f32>, lut: PyReadonlyArray2<'_, f32>,
                         clim: (f32, f32), width: f32, overlay: bool, opacity: f32,
-                        nan_color: (f32, f32, f32, f32)) -> PyResult<()> {
+                        nan_color: (f32, f32, f32, f32), xray: bool) -> PyResult<()> {
         self.check()?;
         let seg = segments.as_array();
         if seg.ncols() != 6 {
@@ -1290,8 +1385,7 @@ impl Renderer {
         let sbuf = self.vbuf(name, &pairs, true);
         let u = scalar_uniform(&lut.as_array(), clim, opacity, nan_color,
                                [0.0, 0.0, (width * self.scale).max(1.0), 0.0], false)?;
-        self.put(name, Geom::SSeg { buf, sbuf, count: m as u32 },
-                 if overlay { Pass::LineOverlay } else { Pass::Line }, u);
+        self.put(name, Geom::SSeg { buf, sbuf, count: m as u32 }, line_pass(overlay, xray), u);
         Ok(())
     }
 
@@ -1461,6 +1555,7 @@ fn foamview_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Renderer>()?;
     m.add_class::<cpu::CpuRenderer>()?;
     m.add_function(wrap_pyfunction!(adapters, m)?)?;
+    m.add_function(wrap_pyfunction!(ao::occlusion, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

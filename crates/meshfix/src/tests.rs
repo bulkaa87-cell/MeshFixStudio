@@ -1239,6 +1239,58 @@ fn stl_safe_keeps_a_clean_cube() {
     assert_eq!((r.pairs, r.faces, r.changes()), (0, 0, 0), "{r:?}");
     assert_eq!(m, before);
 }
+
+#[test]
+fn stl_safe_moves_apart_two_bodies_that_cross() {
+    // Two bodies of an assembly in one binary STL: a cube, and a tetrahedron
+    // on the top front edge of the cube (the same two points). The
+    // tetrahedron cuts through the front face of the cube next to that edge.
+    // A reader joins the equal points: the edge then has four faces.
+    let o = [1000.0, 1000.0, 1000.0];
+    let a = cube(10.0, o);
+    let p = |x: f64, y: f64, z: f64| add(o, [x, y, z]);
+    let mut b = Mesh::new(
+        vec![p(0.0, 0.0, 10.0), p(10.0, 0.0, 10.0), p(5.0, 5.0, 8.0), p(5.0, -4.0, 6.0)],
+        vec![[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]],
+    );
+    if volume(&b) < 0.0 {
+        for t in &mut b.triangles {
+            t.swap(1, 2);
+        }
+    }
+    let m = join(&a, &b);
+    let n_a = a.vertices.len();
+    let body: Vec<u32> = (0..m.vertices.len()).map(|v| u32::from(v >= n_a)).collect();
+    assert!(is_clean(&m));
+    assert!(!crate::alphawrap::crossing_faces(&m).is_empty(), "the bodies cross");
+    let rt = crate::stlsafe::round_trip(&m, 1.0);
+    assert_eq!(mesh_info(&rt).non_manifold_edges, 1, "a reader joins the edge");
+    // Without the bodies, each move makes a face cross the other body, and
+    // the crossing check refuses it.
+    let mut one = m.clone();
+    let r = crate::stlsafe::make_stl_safe(&mut one, &crate::stlsafe::GRIDS);
+    assert!(r.left_pairs > 0, "{r:?}");
+    // With the body of each vertex, only a crossing in one body counts.
+    let mut two = m.clone();
+    let r = crate::stlsafe::make_stl_safe_bodies(&mut two, &crate::stlsafe::GRIDS, &body);
+    assert!(!r.undone && r.left_pairs == 0 && r.joined_after == 0, "{r:?}");
+    assert!(r.max_move < 1e-2, "{r:?}");
+    assert!(is_clean(&two));
+    for k in crate::stlsafe::GRIDS {
+        assert_eq!(rt_clean(&two, k), (true, 0), "k {k}");
+    }
+    // Each body alone: no face crosses a face of its own body.
+    let (va, vb) = (volume(&a), volume(&b));
+    let part = |lo: usize, hi: usize| {
+        let mut q = Mesh::new(two.vertices.clone(), Vec::new());
+        q.triangles = two.triangles.iter().copied().filter(|t| (lo..hi).contains(&(t[0] as usize))).collect();
+        q
+    };
+    let (qa, qb) = (part(0, n_a), part(n_a, two.vertices.len()));
+    assert!(crate::alphawrap::crossing_faces(&qa).is_empty());
+    assert!(crate::alphawrap::crossing_faces(&qb).is_empty());
+    assert!((volume(&qa) - va).abs() < 0.05 && (volume(&qb) - vb).abs() < 0.05, "{} {}", volume(&qa) - va, volume(&qb) - vb);
+}
 /// A closed thin wedge (a blade, 3.4 degrees at the knife edge) with five
 /// vertices on the straight knife edge.
 fn blade() -> Mesh {

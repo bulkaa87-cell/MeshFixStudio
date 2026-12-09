@@ -55,15 +55,34 @@ opens STEP files of CAD programs and converts them to these mesh formats.
 - Bodies to export: a section under the log (closed at the start) lists
   the bodies with the colour of the 3D view and a check box (on by
   default). A body without a check is not in the 3D view, and the export
-  writes only the checked bodies. With «A file for
-  each body», each checked body goes to a file of its own:
-  <name>_<body>.<extension> in the selected folder. The program checks
-  each written file.
+  writes only the checked bodies.
+- Two ways to export the checked bodies:
+  - «Export…» (Ctrl+E): all bodies in one file.
+  - «Export Each Body» (the button, or File > Export Each Body): select a
+    format, then a folder. Each body goes to a file of its own, with the
+    name of the body: <name>.<extension>, or <name>_repaired.<extension>
+    after a change of the model. A percent bar shows the progress.
+
+  The program reads each written file again and checks it.
 - STL-safe output: STL and glTF keep float32 coordinates, and an STL reader
   joins points at the same place. Before such an export, the program moves
   the points that the rounding would join or make into a flat triangle, by
-  about 0.001 mm. Thus the file keeps the counts of the repaired mesh. The
-  other formats keep the points as they are.
+  about 0.001 mm. An STL reader also joins the points of different bodies
+  (also of the `solid` blocks of an ASCII STL). Thus where two bodies
+  touch, the program moves their points apart too. The file then keeps the
+  counts of the repaired mesh. The other formats keep the points as they
+  are.
+- View > Visual Style, as in Autodesk Fusion: Shaded (Ctrl+4), Shaded with
+  Hidden Edges (Ctrl+5), Shaded with Visible Edges Only (Ctrl+6), Wireframe
+  (Ctrl+7), Wireframe with Hidden Edges (Ctrl+8), Wireframe with Visible
+  Edges Only (Ctrl+9). The edges are the edges of the triangles. In a
+  wireframe, each body has its colour.
+- View > Ambient Occlusion (Ctrl+Shift+A) and View > Cavity
+  (Ctrl+Shift+C), each on or off, with a shaded style. Ambient occlusion
+  makes gaps, inner corners and holes darker. Cavity makes concave edges
+  darker and convex edges lighter. The program computes them from the
+  mesh in the background (a bar in the status bar), and keeps the result
+  while the model does not change.
 - Undo and Reset. Languages: English and Ukrainian.
 - The 3D view works on all GPUs and without a GPU: wgpu (DX12, Vulkan,
   Metal), software adapters (WARP, lavapipe, llvmpipe), VTK, and a CPU

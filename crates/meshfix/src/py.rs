@@ -201,17 +201,40 @@ fn mesh_from<'py>(points: &numpy::PyReadonlyArray2<'py, f64>, tris: &numpy::PyRe
     ))
 }
 
-/// Only the last step stl_safe_output on a mesh (for checks and diagnosis).
-/// Returns (points, tris, report dict as report["stl_safe"]).
+/// Only the last step stl_safe_output on a mesh (for the export and for
+/// diagnosis). bodies: None, or the body of each point (N ints >= 0) when
+/// the mesh is several bodies that one file keeps as one (a binary STL of
+/// an assembly). Then a face may cross a face of another body after a move
+/// (stlsafe.rs), and the points keep their order: `bodies` is also the
+/// body of each point of the result. Returns (points, tris, report dict as
+/// report["stl_safe"]).
 #[pyfunction]
+#[pyo3(signature = (points, tris, bodies=None))]
 fn stl_safe<'py>(
     py: Python<'py>,
     points: numpy::PyReadonlyArray2<'py, f64>,
     tris: numpy::PyReadonlyArray2<'py, i64>,
+    bodies: Option<numpy::PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyDict>)> {
     let mut m = mesh_from(&points, &tris)?;
+    let body: Option<Vec<u32>> = match bodies {
+        None => None,
+        Some(b) => {
+            let b = b.as_array();
+            if b.len() != m.vertices.len() {
+                return Err(PyValueError::new_err("bodies: one value for each point"));
+            }
+            if b.iter().any(|&x| x < 0 || x > u32::MAX as i64) {
+                return Err(PyValueError::new_err("bodies: a value is out of range"));
+            }
+            Some(b.iter().map(|&x| x as u32).collect())
+        }
+    };
     let (m, r) = py.detach(move || {
-        let r = crate::stlsafe::make_stl_safe(&mut m, &crate::stlsafe::GRIDS);
+        let r = match &body {
+            Some(b) => crate::stlsafe::make_stl_safe_bodies(&mut m, &crate::stlsafe::GRIDS, b),
+            None => crate::stlsafe::make_stl_safe(&mut m, &crate::stlsafe::GRIDS),
+        };
         (m, r)
     });
     let (nv, nf) = (m.vertices.len(), m.triangles.len());

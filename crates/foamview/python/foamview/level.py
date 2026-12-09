@@ -1638,11 +1638,27 @@ class Plotter:
             fld = _field(a.mesh, st["scalars"], st.get("preference", "point"))
             if fld is not None and a._values is not None and len(a._values) == len(fld[0]):
                 fld = (a._values, fld[1])
+        # The shade (a point array of factors of the colour: ambient
+        # occlusion, cavity) needs the field path: a layer of one colour
+        # becomes a field of one value. An old foamview.pyd has no shade.
+        shade = None
+        if (st.get("shade") is not None and a.kind == "surface"
+                and not st.get("depth_only") and hasattr(g, "set_scalar_triangles")):
+            arr = a.mesh.point_data.get(st["shade"]) if a.mesh is not None else None
+            if arr is not None and len(arr) == a.mesh.n_points:
+                shade = np.ascontiguousarray(arr, np.float32).ravel()
+            if shade is not None and fld is None:
+                fld = (np.zeros(a.mesh.n_cells, np.float32), "cell")
+                # The light of a plain surface (ambient 0 = 0.18), not of
+                # a field: the shade must not change the brightness.
+                st = dict(st, lut=np.array([rgb], np.float32), clim=(-0.5, 0.5),
+                          plain_light=True)
         if a.kind == "surface":
             cells = fld is not None and fld[1] == "cell"
             tri = _triangles(a.mesh, cells=cells)
             if tri is not None:
-                mode = ("overlay" if st.get("overlay") else
+                mode = ("depth" if st.get("depth_only") else
+                        "overlay" if st.get("overlay") else
                         "transparent" if alpha < 0.999 else "opaque")
                 lighting = bool(st.get("lighting", True))
                 if fld is not None:
@@ -1651,12 +1667,14 @@ class Plotter:
                     normals = None
                     if not cells and lighting and st.get("smooth"):
                         normals = _point_normals(pts, tris)
+                    extra = {} if shade is None else {"shade": shade}
                     g.set_scalar_triangles(
                         a.name, pts, tris, np.ascontiguousarray(v, np.float32), st["lut"],
                         tuple(map(float, st["clim"])), cell=cells, normals=normals,
                         opacity=alpha, nan_color=st.get("nan_color", NAN_COLOR), mode=mode,
                         lighting=lighting, specular=float(st.get("specular", 0.0)),
-                        ambient=FIELD_AMBIENT)
+                        ambient=0.0 if st.get("plain_light") else FIELD_AMBIENT,
+                        **extra)
                     a._field = {"where": fld[1], "cid": cid}
                 else:
                     g.set_triangles(a.name, tri[0], tri[1], col, mode=mode, lighting=lighting,
@@ -1669,16 +1687,19 @@ class Plotter:
                                     width=1.0, overlay=True)
         elif a.kind == "lines":
             got = _segments(a.mesh, wireframe=bool(st.get("wireframe")), field=fld)
+            # x-ray: no depth test (hidden edges). Only when asked: an old
+            # foamview.pyd does not know the argument.
+            xray = {"xray": True} if st.get("xray") else {}
             if isinstance(got, tuple):
                 g.set_scalar_lines(a.name, got[0], got[1], st["lut"],
                                    tuple(map(float, st["clim"])),
                                    width=float(st.get("line_width", 1.0)),
                                    overlay=bool(st.get("overlay")), opacity=alpha,
-                                   nan_color=st.get("nan_color", NAN_COLOR))
+                                   nan_color=st.get("nan_color", NAN_COLOR), **xray)
                 a._field = {"where": "segments", "cid": None}
             elif got is not None:
                 g.set_lines(a.name, got, col, width=float(st.get("line_width", 1.0)),
-                            overlay=bool(st.get("overlay")))
+                            overlay=bool(st.get("overlay")), **xray)
         elif a.kind == "points":
             seg = _points(a.mesh)
             if seg is not None:
@@ -1768,12 +1789,20 @@ class Plotter:
                  render_lines_as_tubes=False, lighting=True, scalars=None, cmap=None,
                  show_scalar_bar=True, scalar_bar_args=None, render=True, clim=None,
                  n_colors=256, preference="point", nan_color=None, edge_color=None,
-                 flip_scalars=False, **_ignored):
+                 flip_scalars=False, overlay=False, xray=False, depth_only=False,
+                 shade=None, **_ignored):
+        """pyvista's add_mesh, and four keys of foamview only:
+        overlay — lines on a surface (depth bias, no flicker); xray — lines
+        without the depth test (they show through the surfaces); depth_only —
+        a surface without colour that hides the lines behind it; shade — the
+        name of a point array: a factor of the colour of each vertex."""
         name = name or f"actor{len(self.actors)}"
         m = _as_polydata(mesh)
         st = dict(color=color or "#b9c4cf", opacity=opacity, specular=specular,
                   lighting=lighting, smooth=bool(smooth_shading),
-                  show_edges=bool(show_edges), edge_color=edge_color or "#000000")
+                  show_edges=bool(show_edges), edge_color=edge_color or "#000000",
+                  overlay=bool(overlay), xray=bool(xray), depth_only=bool(depth_only),
+                  shade=shade)
         if point_size is not None and not _has_faces(m) and not m.n_lines:
             kind = "points"
             st["point_size"] = point_size

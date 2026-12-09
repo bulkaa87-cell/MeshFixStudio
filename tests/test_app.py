@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import traceback
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 if os.name == "nt":                     # fonts for the off-screen pictures
@@ -524,15 +525,53 @@ def part_split(win):
     pump(100)
     check("all checked again: all in the view",
           actor_mesh(win.view.actors["body"]).n_cells == 24)
-    files = win.export_bodies(os.path.join(TMP, "each.stl"), "stl")
-    wait(win)
-    check("export each body: each_1.stl, each_2.stl",
-          [f.name for f in files] == ["each_1.stl", "each_2.stl"]
-          and all(f.is_file() for f in files), files)
+    # «Export Each Body»: a button and File > Export Each Body, with a
+    # format menu; the old check box «A file for each body» is gone.
+    keys = list(win.act_each)
+    check("export each body: a button with a menu of each format",
+          win.btn_each.isEnabled() and win.btn_each.menu() is win.menu_each
+          and keys == list(geo.EXPORT_FORMATS)
+          and not hasattr(win, "chk_each"), keys)
+    check("export each body: in the File menu",
+          any(a.menu() is win.menu_each
+              for a in win.menuBar().actions()[0].menu().actions()))
+    each_dir = os.path.join(TMP, "each")
+    os.makedirs(each_dir, exist_ok=True)
+    real_dir = QtWidgets.QFileDialog.getExistingDirectory
+    asked = []
+
+    def pick_dir(*args, **_kw):
+        asked.append(args)
+        return each_dir
+    QtWidgets.QFileDialog.getExistingDirectory = staticmethod(pick_dir)
+    try:
+        win.act_each["stl"].trigger()
+        wait(win)
+    finally:
+        QtWidgets.QFileDialog.getExistingDirectory = real_dir
+    files = sorted(Path(each_dir).glob("*.stl"))
+    check("export each body: the folder dialog, then a file for each body "
+          "with its name and _repaired",
+          len(asked) == 1 and [f.name for f in files]
+          == ["touch_1_repaired.stl", "touch_2_repaired.stl"],
+          (asked, [f.name for f in files]))
     check("export each body: the check of each file",
           len(win.export_checks) == 2 and all(
               d.closed and d.n_triangles == 12 for d in win.export_checks),
           [(d.closed, d.n_triangles) for d in win.export_checks])
+    check("export each body: the format and the folder are kept",
+          win.store.value("export_format") == "stl"
+          and Path(win.store.value("export_folder")) == Path(each_dir))
+    lst.item(1).setCheckState(QtCore.Qt.Unchecked)
+    pump(100)
+    files = win.export_each(each_dir, "obj")
+    wait(win)
+    check("export each body: only the checked bodies, OBJ",
+          [f.name for f in files] == ["touch_1_repaired.obj"]
+          and files[0].is_file() and len(win.export_checks) == 1,
+          [f.name for f in files])
+    lst.item(1).setCheckState(QtCore.Qt.Checked)
+    pump(100)
 
     # Several files: a body for each file, one colour for each body.
     a = os.path.join(TMP, "first.stl")
@@ -733,6 +772,109 @@ def part_step(win):
     win.busy.valueChanged.disconnect(values.append)
 
 
+def model_mm(mesh):
+    """The points of the view in the mm of the test scene (the view can
+    show other units): the scene is 60 mm long in x and starts at 0."""
+    p = np.asarray(mesh.points, float)
+    lo, hi = p.min(axis=0), p.max(axis=0)
+    return (p - lo) * (60.0 / (hi[0] - lo[0]))
+
+
+def part_look(win):
+    print("2d. View > Visual Style, Ambient Occlusion, Cavity")
+    from meshfix_studio import look
+    plate = pv.Box(bounds=(0, 60, 0, 40, 0, 8)).triangulate().subdivide(1)
+    block = pv.Box(bounds=(36, 56, 8, 32, 8, 30)).triangulate().subdivide(1)
+    paths = [os.path.join(TMP, "plate.stl"), os.path.join(TMP, "block.stl")]
+    plate.save(paths[0])
+    block.save(paths[1])
+    check("open two touching bodies", win.open_files(paths) and wait(win))
+    v = win.view
+    check("Visual Style: six styles, Ctrl+4 ... Ctrl+9",
+          [a.shortcut().toString() for a in win.act_style.values()]
+          == [f"Ctrl+{i}" for i in range(4, 10)])
+    # The layers of each style ("body" is the surface, "edges" the lines you
+    # see, "hidden" the lines behind the surfaces).
+    want = {
+        "shaded": ({"body"}, set()),
+        "shaded_hidden": ({"body", "hidden"}, {"edges"}),
+        "shaded_visible": ({"body"}, {"edges"}),
+        "wireframe": ({"edges"}, set()),
+        "wireframe_hidden": ({"body", "hidden"}, {"edges"}),
+        "wireframe_visible": ({"body"}, {"edges"}),
+    }
+    for key, (must, gpu_only) in want.items():
+        win.act_style[key].trigger()
+        pump(100)
+        have = set(k for k in v.actors if k in ("body", "edges", "hidden"))
+        need = must | (gpu_only if v.backend == "foamview" else set())
+        check(f"{key}: the layers {sorted(need)}", have == need, sorted(have))
+        check(f"{key}: the setting", win.store.value("visual_style") == key)
+    if v.backend == "foamview":
+        edges = actor_mesh(v.actors["edges"])
+        n_tri = sum(m.n_cells for m in (plate, block))
+        # Each closed body: edges = 3/2 of its triangles.
+        check("edges: each edge of the triangles one time",
+              edges.n_cells == n_tri * 3 // 2, (edges.n_cells, n_tri))
+        check("wireframe: the lines have the colours of the bodies",
+              v.actors["edges"].style.get("scalars") is not None)
+        win.act_style["wireframe_hidden"].trigger()
+        pump(100)
+        check("hidden edges: x-ray", v.actors["hidden"].style.get("xray"))
+        check("wireframe: the surface hides the lines, no colour",
+              v.actors["body"].style.get("depth_only"))
+    win.act_style["shaded"].trigger()
+    win.act_ao.setChecked(True)
+    check("AO: the bar shows while the thread computes",
+          win.shade_bar.isVisible() or v._shade_job is None)
+    end = QtCore.QDeadlineTimer(60000)
+    while v._shade_job is not None and not end.hasExpired():
+        pump(50)
+    check("AO: the thread ends, the bar goes", v._shade_job is None
+          and not win.shade_bar.isVisible())
+    body = actor_mesh(v.actors["body"])
+    k = (np.asarray(body.point_data[look.SHADE])
+         if look.SHADE in body.point_data else None)
+    if v.backend == "foamview":
+        check("AO: the model has a shade", k is not None)
+    if k is not None:
+        p = model_mm(body)
+        # On the plate near the foot of the block: dark. Far from it: open.
+        foot = (np.isclose(p[:, 2], 8) & (p[:, 0] > 33) & (p[:, 0] < 36)
+                & (p[:, 1] > 12) & (p[:, 1] < 28))
+        far = np.isclose(p[:, 2], 8) & (p[:, 0] < 6)
+        check("AO: darker at the foot of the block than far from it",
+              foot.any() and far.any() and k[foot].mean() < k[far].mean() - 0.1,
+              (k[foot].mean() if foot.any() else None,
+               k[far].mean() if far.any() else None))
+    win.act_cavity.setChecked(True)
+    win.act_ao.setChecked(False)
+    end = QtCore.QDeadlineTimer(60000)
+    while v._shade_job is not None and not end.hasExpired():
+        pump(50)
+    body = actor_mesh(v.actors["body"])
+    if look.SHADE in body.point_data:
+        k = np.asarray(body.point_data[look.SHADE])
+        p = model_mm(body)
+        top_edge = np.isclose(p[:, 2], 30) & np.isclose(p[:, 0], 56)
+        flat = (np.isclose(p[:, 2], 30) & (p[:, 0] > 40) & (p[:, 0] < 52)
+                & (p[:, 1] > 12) & (p[:, 1] < 28))
+        check("Cavity: a convex edge lighter than a flat face",
+              top_edge.any() and flat.any()
+              and k[top_edge].mean() > k[flat].mean() + 0.05,
+              (k[top_edge].mean() if top_edge.any() else None,
+               k[flat].mean() if flat.any() else None))
+        check("Cavity: a flat face keeps its colour",
+              flat.any() and abs(float(k[flat].mean()) - 1.0) < 0.02)
+    check("AO and Cavity: the settings",
+          win.store.value("cavity") in (True, "true")
+          and win.store.value("ambient_occlusion") in (False, "false"))
+    win.act_cavity.setChecked(False)
+    pump(100)
+    check("no shade: the plain model again",
+          look.SHADE not in actor_mesh(v.actors["body"]).point_data)
+
+
 def main():
     t0 = time.time()
     try:
@@ -741,6 +883,7 @@ def main():
         part_formats(win)
         part_split(win)
         part_step(win)
+        part_look(win)
         win.close()
         pump(200)
         part_close()

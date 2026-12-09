@@ -8,8 +8,11 @@
 4. The method list: the Windows method only on Windows.
 5. The languages: English keys, the Ukrainian catalogue of the core.
 6. The step ids (and the old ids of a saved report), the file formats.
+6c. The text of a release (tools/release_notes.py): only the section of
+   its version.
 6b. Split into parts: solids that touch on a face, an edge or a vertex,
-   a cavity, the body names, a binary STL round trip.
+   a cavity, the body names, a binary STL round trip, the file names of
+   «Export Each Body», bodies that touch or cross in one STL file.
 7. Each file format: the repaired test meshes written and read again
    (the same counts, triangles and size, in mm and in m), two bodies, the
    units of 3MF and glTF.
@@ -474,6 +477,53 @@ def part_split():
     names = [f.name for f in geo.body_file_names(odd, "x/m.obj")]
     check("save_bodies: bad characters, equal names, no name",
           names == ["m_a_b.obj", "m_a_b_2.obj", "m_3.obj"], names)
+    # each_body_files («Export Each Body»): the names of the bodies.
+    names = [f.name for f in geo.each_body_files(odd, "x", ".obj",
+                                                 "_repaired", "m")]
+    check("each_body_files: bad characters, equal names, no name",
+          names == ["a_b_repaired.obj", "a_b_repaired_2.obj",
+                    "m_3_repaired.obj"], names)
+    names = [f.name for f in geo.each_body_files(poly(*a), "x", ".stl", "",
+                                                 "part")]
+    check("each_body_files: one body without a name: the stem",
+          names == ["part.stl"], names)
+    files = geo.each_body_files(split, folder, ".stl", "_repaired")
+    done = geo.save_bodies(split, None, "stl", unit_m=0.001, files=files)
+    check("save_bodies with files: box_1_repaired.stl, box_2_repaired.stl",
+          [f.name for f, _i, _b in done]
+          == ["box_1_repaired.stl", "box_2_repaired.stl"]
+          and all(geo.load_surface(str(f)).n_cells == 12
+                  for f, _i, _b in done), [str(f) for f, _i, _b in done])
+
+    # Bodies of an assembly in one STL file: a reader joins their equal
+    # points (also of the `solid` blocks of an ASCII STL). A cube, and a
+    # tetrahedron on its top front edge (the same two points) that cuts
+    # through the front face of the cube. The step stl_safe_output gets
+    # the body of each point: it moves the points apart, and a face may
+    # cross a face of the other body. Without the bodies, the crossing
+    # check stopped each move, and the file had a non-manifold edge.
+    tp = np.array([[0, 0, 10], [10, 0, 10], [5, 5, 8], [5, -4, 6]], float)
+    tt = np.array([[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]], np.int64)
+    va, vb, vc = tp[tt[:, 0]], tp[tt[:, 1]], tp[tt[:, 2]]
+    if np.einsum("ij,ij->i", va, np.cross(vb, vc)).sum() < 0:
+        tt = tt[:, [0, 2, 1]]                           # outward normals
+    tetra = poly(tp, tt)
+    d = geo.diagnose(tetra)
+    check("the tetrahedron is closed and points out",
+          d.closed and d.signed_volume > 0 and d.flipped_faces == 0,
+          (d.closed, d.signed_volume))
+    for label, second in (("touch on a face", poly(*face)),
+                          ("share an edge and cross", tetra)):
+        both = geo.join_bodies([("cube", poly(*a)), ("other", second)])
+        want = rt(geo.diagnose(both))
+        for key in ("stl", "stl_ascii"):
+            path = os.path.join(folder, f"pair_{key}.stl")
+            info = geo.save_mesh(both, path, key, unit_m=0.001)
+            got = rt(geo.diagnose(geo.load_surface(path)))
+            check(f"{key}, 2 bodies that {label}: the same counts",
+                  got == want and want[2] == 0
+                  and info.stl_safe.get("joined_after") == 0,
+                  (want, got, info.stl_safe))
 
     # remove_bodies (the «Delete» command of the window).
     three = geo.join_bodies([("A", poly(*a)), ("", poly(*far)),
@@ -739,6 +789,39 @@ def part_big(folder):
                 os.remove(path)
 
 
+def part_release_notes():
+    print("6c. the text of a release (tools/release_notes.py)")
+    import importlib.util
+    from _isolate import ROOT
+    spec = importlib.util.spec_from_file_location(
+        "release_notes", os.path.join(ROOT, "tools", "release_notes.py"))
+    rn = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rn)
+    text = ("Intro.\n\n## What is new in 0.2.0\n\n- two\n"
+            "## What is new in 0.1.0\n\n- one\n\n"
+            "## What was new in 0.0.9\n\n- old\n\n## Download\n\nFiles.\n")
+    body = rn.notes(text, "v0.1.0", "https://x/RELEASE_NOTES.md")
+    check("release notes: only the section of the version, the other "
+          "sections, a link to the history",
+          "Intro." in body and "- one" in body and "## Download" in body
+          and "- two" not in body and "- old" not in body
+          and "https://x/RELEASE_NOTES.md" in body
+          and body.count("## What") == 1, body)
+    try:
+        rn.notes(text, "0.3.0")
+        missing = False
+    except ValueError:
+        missing = True
+    check("release notes: no section for the version: an error", missing)
+    with open(os.path.join(ROOT, "RELEASE_NOTES.md"), encoding="utf-8") as f:
+        real = f.read()
+    from meshfix import __version__ as core_version
+    body = rn.notes(real, core_version)
+    check(f"RELEASE_NOTES.md: the text of {core_version} has one «What is "
+          f"new» section", body.count("## What") == 1
+          and f"## What is new in {core_version}" in body, body[:300])
+
+
 def main():
     try:
         part_native()
@@ -747,6 +830,7 @@ def main():
         part_methods()
         part_language()
         part_steps()
+        part_release_notes()
         part_split()
         part_formats()
         part_step()

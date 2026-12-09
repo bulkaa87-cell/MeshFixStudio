@@ -32,10 +32,18 @@
 //!   non-manifold or flipped edges than before, or is no longer clean.
 //!
 //! The moves are some u: about 1e-3 mm on a model of 3 m in mm.
+//!
+//! Several bodies in one file (`make_stl_safe_bodies`): a binary STL has no
+//! bodies, thus an export writes the bodies of an assembly as one mesh. Where
+//! two bodies touch, their points are at the same place, and the reader
+//! joins them: the edges there get four faces. The step moves these points
+//! apart too. There the bodies touch or cut into each other already, thus a
+//! move must not stop at a face of the other body: only a crossing of two
+//! faces of one body counts.
 
 use crate::math::*;
 use crate::mesh::{directed, Grid, Mesh};
-use crate::stages::{undo_crossing_ops, zero_area_limit, VertexFaces};
+use crate::stages::{undo_crossing_ops_in, zero_area_limit, VertexFaces};
 use std::collections::HashMap;
 
 /// Scale factors from the repair coordinates to the file coordinates that
@@ -293,6 +301,21 @@ impl Ctx<'_> {
 /// Make the mesh safe for an STL round trip at the scale factors `grids`
 /// (see the module text). The mesh stays as it is when it gets worse.
 pub fn make_stl_safe(mesh: &mut Mesh, grids: &[f64]) -> StlSafeReport {
+    make_stl_safe_in(mesh, grids, None)
+}
+
+/// As `make_stl_safe`, for a mesh of several bodies that one file keeps as
+/// one mesh (an assembly in a binary STL). `body` gives the body of each
+/// vertex (one value for each vertex). A face may cross a face of another
+/// body after a move (see the module text). The vertices keep their
+/// numbers (no compaction): `body` is also the body of each vertex of the
+/// result.
+pub fn make_stl_safe_bodies(mesh: &mut Mesh, grids: &[f64], body: &[u32]) -> StlSafeReport {
+    assert_eq!(body.len(), mesh.vertices.len(), "one body for each vertex");
+    make_stl_safe_in(mesh, grids, Some(body))
+}
+
+fn make_stl_safe_in(mesh: &mut Mesh, grids: &[f64], body: Option<&[u32]>) -> StlSafeReport {
     let mut rep = StlSafeReport::default();
     if mesh.triangles.is_empty() {
         return rep;
@@ -532,9 +555,10 @@ pub fn make_stl_safe(mesh: &mut Mesh, grids: &[f64]) -> StlSafeReport {
         if !tried_any {
             break;
         }
-        // Changes that make a face cross another face go back.
+        // Changes that make a face cross another face (of the same body)
+        // go back.
         let t1 = std::time::Instant::now();
-        undo_crossing_ops(mesh, &mut remap, &cols, &flips, &moves);
+        undo_crossing_ops_in(mesh, &mut remap, &cols, &flips, &moves, body);
         rep.t_cross += t1.elapsed().as_secs_f64();
         let kept_cols = cols.iter().filter(|c| remap[c.1 as usize] == c.0).count();
         let kept_moves = moves.iter().filter(|&&(v, old)| mesh.vertices[v as usize] != old).count();
@@ -592,7 +616,10 @@ pub fn make_stl_safe(mesh: &mut Mesh, grids: &[f64]) -> StlSafeReport {
         .fold(0.0, f64::max);
     rep.left_pairs = near_pairs(mesh, &used, ctx.lim).0.len();
     rep.left_faces = risky_faces(mesh, ctx.thr, grids).len();
-    if rep.collapsed > 0 {
+    // With `body`, the vertices keep their numbers, thus `body` stays the
+    // body of each vertex of the result. A vertex that a collapse removed
+    // stays in the list, without a face.
+    if rep.collapsed > 0 && body.is_none() {
         mesh.compact();
     }
     rep.joined_after = grids.iter().map(|&k| joined_at(mesh, k)).sum();

@@ -995,7 +995,10 @@ def save_mesh(mesh: pv.PolyData, path, fmt=None, *, unit_m: float = 1.0,
     an STL or a glTF file is written (float32 coordinates; STL also joins
     equal points). The other formats do not need it and keep the points
     as they are.
-    A format without bodies gets all bodies as one.
+    A format without bodies gets all bodies as one. An STL reader joins
+    equal points of all bodies (also of the `solid` blocks of an ASCII
+    STL): where two bodies touch, the step also moves their points apart.
+    Else the edges there get four faces in the file.
     """
     fmt = (FORMATS[fmt] if isinstance(fmt, str)
            else fmt or format_for(path))
@@ -1011,11 +1014,14 @@ def save_mesh(mesh: pv.PolyData, path, fmt=None, *, unit_m: float = 1.0,
     n = len(parts)
     for p in parts:
         p.points = p.points * k
-    if not fmt.bodies and n > 1:
-        parts = [_fmt._merged(parts, stem)]
     report = None
     if fmt.stl_safe and stl_safe:
-        report = _stl_safe(parts)
+        if fmt.joins and n > 1:
+            parts, report = _stl_safe_joined(parts)
+        else:
+            report = _stl_safe(parts)
+    if not fmt.bodies and n > 1:
+        parts = [_fmt._merged(parts, stem)]
     fmt.write(path, parts, unit)
     return SaveInfo(path, fmt, unit, fmt.unit is not None, n, len(parts),
                     report)
@@ -1030,11 +1036,9 @@ def body_file_names(mesh: pv.PolyData, path, source_stem: str = "") -> list:
     prefix `source_stem`_ (the names that «Split» gives), or the number of
     the body when it has no name. Two equal labels get _2, _3, ..."""
     path = Path(path)
-    given = given_names(mesh)
-    n = len(split_bodies(mesh))
+    given = _given_of_bodies(mesh)
     out, seen = [], set()
-    for i in range(n):
-        name = given[i] if i < len(given) else ""
+    for i, name in enumerate(given):
         if source_stem and name.startswith(source_stem + "_"):
             name = name[len(source_stem) + 1:]
         label = _BAD_NAME.sub("_", name).strip(" .") or str(i + 1)
@@ -1048,25 +1052,99 @@ def body_file_names(mesh: pv.PolyData, path, source_stem: str = "") -> list:
     return out
 
 
-def save_bodies(mesh: pv.PolyData, path, fmt=None, *, unit_m: float = 1.0,
-                stl_safe: bool = True, source_stem: str = "") -> list:
-    """Write each body of `mesh` to a file of its own (body_file_names()),
-    with save_mesh(). Returns [(path, SaveInfo, body mesh)]. A 3MF, OBJ,
-    ASCII STL or glTF file keeps the name of its body."""
-    files = body_file_names(mesh, path, source_stem)
+def _given_of_bodies(mesh: pv.PolyData) -> list:
+    """The given name ("" for none) of each body that split_bodies() gives,
+    in the same order (split_bodies() skips a body without triangles)."""
+    given = given_names(mesh)
     names = body_names(mesh)
+    if len(names) <= 1:
+        return [given[0] if given else ""]
+    have = set(np.unique(np.asarray(mesh.cell_data[BODY])).tolist())
+    return [given[i] if i < len(given) else ""
+            for i in range(len(names)) if i in have]
+
+
+def each_body_files(mesh: pv.PolyData, folder, suffix: str, tag: str = "",
+                    stem: str = "mesh") -> list:
+    """The file of each body for «Export Each Body»: <name><tag><suffix> in
+    `folder`. name: the name of the body (bad characters become _). A body
+    without a name gets <stem>_<number>, and a model of one such body gets
+    <stem>. Two equal names get _2, _3, ..."""
+    folder = Path(folder)
+    given = _given_of_bodies(mesh)
+    out, seen = [], set()
+    for i, name in enumerate(given):
+        if not name:
+            name = stem if len(given) == 1 else f"{stem}_{i + 1}"
+        base = _BAD_NAME.sub("_", name).strip(" .") or f"{stem}_{i + 1}"
+        file = folder / f"{base}{tag}{suffix}"
+        k = 2
+        while file.name.lower() in seen:
+            file = folder / f"{base}{tag}_{k}{suffix}"
+            k += 1
+        seen.add(file.name.lower())
+        out.append(file)
+    return out
+
+
+def save_bodies(mesh: pv.PolyData, path, fmt=None, *, unit_m: float = 1.0,
+                stl_safe: bool = True, source_stem: str = "",
+                files=None, progress=None) -> list:
+    """Write each body of `mesh` to a file of its own, with save_mesh().
+    files: the path of each body (each_body_files()); None =
+    body_file_names(mesh, path, source_stem). fmt: a key of FORMATS or a
+    Format; None = the format of the suffix of `path` (or of the first
+    file). progress: fn(i, n, path) before each file. Returns
+    [(path, SaveInfo, body mesh)]. A 3MF, OBJ, ASCII STL or glTF file
+    keeps the name of its body."""
+    if files is None:
+        files = body_file_names(mesh, path, source_stem)
+    files = [Path(f) for f in files]
+    if fmt is None:
+        fmt = format_for(path if path is not None else files[0])
+    bodies = split_bodies(mesh)
+    if len(files) != len(bodies):
+        raise ValueError(f"{len(files)} files for {len(bodies)} bodies")
     out = []
-    for i, ((_name, body), file) in enumerate(zip(split_bodies(mesh), files)):
-        name = names[i] if i < len(names) else file.stem
-        one = join_bodies([(name, body)])
+    for i, ((name, body), file) in enumerate(zip(bodies, files)):
+        if progress is not None:
+            progress(i, len(files), file)
+        one = join_bodies([(name or file.stem, body)])
         info = save_mesh(one, file, fmt, unit_m=unit_m, stl_safe=stl_safe)
         out.append((file, info, body))
     return out
 
 
-def _stl_safe(parts: list) -> dict | None:
-    """The step stl_safe_output on each body (in place). None without the
+def _stl_safe_joined(parts: list) -> tuple:
+    """The step stl_safe_output on all parts at once, for a file whose
+    reader joins equal points of all bodies (STL). The step gets the body
+    of each point: where two bodies touch, it moves their points apart,
+    and a face may cross a face of the other body (stlsafe.rs). Returns
+    (the parts, the counts of the step); the counts are None without the
     native module."""
+    one = _fmt._merged(parts, "all")
+    body = np.repeat(np.arange(len(parts), dtype=np.int64),
+                     [len(p.points) for p in parts])
+    report = _stl_safe([one], [body])
+    if report is None:
+        return parts, None
+    # With the bodies, the step keeps the numbers of the points: `body` is
+    # still the body of each point.
+    of_face = body[one.tris[:, 0]] if len(one.tris) else body[:0]
+    out = []
+    for i, p in enumerate(parts):
+        t = one.tris[of_face == i]
+        used, local = np.unique(t.ravel(), return_inverse=True)
+        out.append(_fmt.Part(p.name, one.points[used],
+                             local.reshape(-1, 3).astype(np.int64)))
+    return out, report
+
+
+def _stl_safe(parts: list, bodies: list | None = None) -> dict | None:
+    """The step stl_safe_output on each part (in place). bodies: None, or
+    for each part None or the body of each of its points (a part that is
+    several bodies in one: _stl_safe_joined). None without the native
+    module."""
     try:
         from . import _native as rs
     except ImportError:
@@ -1074,11 +1152,14 @@ def _stl_safe(parts: list) -> dict | None:
     if not hasattr(rs, "stl_safe"):
         return None
     total: dict = {}
-    for p in parts:
+    for i, p in enumerate(parts):
         if not len(p.tris):
             continue
-        q, t, rep = rs.stl_safe(np.ascontiguousarray(p.points, np.float64),
-                                np.ascontiguousarray(p.tris, np.int64))
+        args = [np.ascontiguousarray(p.points, np.float64),
+                np.ascontiguousarray(p.tris, np.int64)]
+        if bodies is not None and bodies[i] is not None:
+            args.append(np.ascontiguousarray(bodies[i], np.int64))
+        q, t, rep = rs.stl_safe(*args)
         p.points, p.tris = np.asarray(q), np.asarray(t, np.int64)
         for key, value in rep.items():
             if isinstance(value, (int, float)) and not isinstance(value, bool):

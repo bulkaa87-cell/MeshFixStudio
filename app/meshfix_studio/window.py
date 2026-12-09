@@ -26,7 +26,9 @@ the units of the input file, 3MF in mm and glTF in m.
 
 BODIES. A file can have several bodies (3MF objects, OBJ objects, ASCII
 STL solids, glTF nodes). The repair repairs each body alone, and the
-export keeps them where the format can (meshfix.formats).
+export keeps them where the format can (meshfix.formats). «Export Each
+Body» writes each checked body to a file of its own, with the name of the
+body (meshfix.check.each_body_files and save_bodies).
 
 STL-SAFE OUTPUT. The repair here does not run the step stl_safe_output.
 The export applies it to the file coordinates, only for STL and glTF
@@ -62,6 +64,7 @@ from meshfix.i18n import tr
 from meshfix.qt import RepairWorker, end_process
 
 from . import __version__
+from . import look
 from . import update
 
 APP_NAME = "MeshFix Studio"
@@ -168,6 +171,10 @@ def body_color(i: int, n: int) -> str:
 
 COL_SELECTED = "#ff9500"     # the selected bodies (as in OpenFOAM Studio)
 COL_SECTION = "#33d1ff"      # the cut line of the section view
+COL_EDGE = "#1b1f24"         # the edges on the surfaces (View > Visual Style)
+COL_WIRE = "#d8dee6"         # the edges of a wireframe of one body
+COL_HIDDEN = "#aab4bf"       # the edges behind the surfaces
+HIDDEN_OPACITY = 0.3
 
 
 def pick_ray(cam, w: float, h: float, x: float, y: float):
@@ -222,17 +229,133 @@ class MeshViewport(vp.Viewport):
 
     FIT_ALL = False
 
+    # The shade (ambient occlusion, cavity) is computed in a thread:
+    # shade_busy(True) at the start, (False) at the end.
+    shade_busy = QtCore.Signal(bool)
+    _shade_done = QtCore.Signal(object)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.to_model_requested.connect(self.fit_body)
+        self._shade_cache = look.ShadeCache()
+        self._shade_job = None          # the request that the thread computes
+        self._shade_done.connect(self._shade_ready)
         # The number of bodies of the whole model (the window sets it). A
         # body keeps its colour when the view shows only some bodies.
         self.n_bodies = 0
 
-    def body_style(self, mesh) -> dict:
-        """One colour for each body when the mesh has more than one (for
-        example after «Split»). The list «Bodies to export» uses the same
-        colours (body_color)."""
+    # ------------------------------------------------------------ the look
+    # View > Visual Style, Ambient Occlusion, Cavity (look.py).
+    style = look.DEFAULT_STYLE
+    ao = False
+    cavity = False
+    _top = None                         # VTK: the renderer of the x-ray lines
+    _shown = None                       # the last mesh of show_body
+
+    def set_look(self, style: str | None = None, ao: bool | None = None,
+                 cavity: bool | None = None) -> None:
+        """Change the look and draw the model again."""
+        if style is not None and style in look.STYLE_KEYS:
+            self.style = style
+        if ao is not None:
+            self.ao = bool(ao)
+        if cavity is not None:
+            self.cavity = bool(cavity)
+        if self._shown is not None:
+            self.show_body(self._shown)
+
+    @property
+    def _vtk(self) -> bool:
+        return self.backend != "foamview"
+
+    def show_body(self, mesh, reset=False):
+        """The model in the visual style, with the shade (look.py)."""
+        self._drop("edges")
+        self._drop("hidden")
+        self._shown = mesh
+        if mesh is None or not mesh.n_cells:
+            super().show_body(mesh, reset)
+            return
+        if "Normals" not in mesh.point_data:
+            mesh = geo.display_mesh(mesh)
+        lines_of = mesh                 # the edges: of the model itself
+        if look.has_surface(self.style) and (self.ao or self.cavity):
+            try:
+                mesh = self._shade_cache.peek(
+                    mesh, look.shaded_key(self.ao, self.cavity))
+            except KeyError:
+                # Show the model now without the shade; the thread computes
+                # it, and _shade_ready shows the model again.
+                self._start_shade(self._shown, mesh)
+        if self._vtk:
+            # VTK draws the visible edges of a wireframe with its
+            # hidden-line pass (body_style).
+            self.renderer_hlr(self.style.startswith("wireframe")
+                              and look.hides_lines(self.style))
+        super().show_body(mesh, reset)
+        if self.style == "wireframe":
+            self._hide_actor("body")    # only the lines, no surface
+        elif self._vtk and self.style in ("shaded_hidden", "shaded_visible"):
+            # VTK draws the edges of the surface itself, without flicker.
+            try:
+                prop = self.actors["body"].GetProperty()
+                prop.SetEdgeVisibility(True)
+                prop.SetEdgeColor(QtGui.QColor(COL_EDGE).getRgbF()[:3])
+            except Exception:                               # noqa: BLE001
+                pass
+        self._show_edges(lines_of)
+        self.set_visible("body", self.chk["body"].isChecked())
+        self.plotter.render()
+
+    def _start_shade(self, shown, mesh) -> None:
+        import threading
+        job = (shown, self.ao, self.cavity)
+        self._shade_job = job
+        self.shade_busy.emit(True)
+        cache = self._shade_cache
+
+        def run():
+            try:
+                look.shaded_mesh(mesh, job[1], job[2], cache)
+            except Exception as exc:                        # noqa: BLE001
+                # No shade, and no new try for this mesh.
+                print(f"shade: {exc}", file=sys.stderr)
+                cache.get(mesh, look.shaded_key(job[1], job[2]), lambda: mesh)
+            self._shade_done.emit(job)
+
+        threading.Thread(target=run, name="shade", daemon=True).start()
+
+    @QtCore.Slot(object)
+    def _shade_ready(self, job) -> None:
+        if job is not self._shade_job:
+            return                      # an old request: a newer one runs
+        self._shade_job = None
+        self.shade_busy.emit(False)
+        shown, ao, cav = job
+        if (shown is self._shown and ao == self.ao and cav == self.cavity
+                and look.has_surface(self.style)):
+            self.show_body(shown)
+
+    def renderer_hlr(self, on: bool) -> bool:
+        """VTK: the hidden-line removal of the main renderer (wireframe
+        without the hidden edges). Returns True when it is on."""
+        try:
+            self.plotter.renderer.SetUseHiddenLineRemoval(bool(on))
+        except Exception:                                   # noqa: BLE001
+            return False
+        return bool(on)
+
+    def _hide_actor(self, key: str) -> None:
+        """Remove the actor, but keep the bounds of the model."""
+        item = self.actors.pop(key, None)
+        if item is not None:
+            try:
+                self.plotter.remove_actor(item, render=False)
+            except Exception:                               # noqa: BLE001
+                pass
+
+    def _body_colors(self, mesh) -> dict:
+        """The colour arguments of the body (one colour per body)."""
         if geo.BODY in mesh.cell_data:
             ids = np.asarray(mesh.cell_data[geo.BODY])
             n = max(int(ids.max()) + 1 if ids.size else 0, self.n_bodies)
@@ -242,12 +365,122 @@ class MeshViewport(vp.Viewport):
                 return {"scalars": geo.BODY, "preference": "cell",
                         "cmap": colors, "clim": (-0.5, n - 0.5),
                         "n_colors": k, "show_scalar_bar": False}
-        return super().body_style(mesh)
+        return {"color": vp.COL_BODY}
+
+    def _vtk_rgb(self, mesh) -> np.ndarray:
+        """VTK: the colour of each point with the shade (VTK has no shade:
+        the colours carry it)."""
+        k = np.asarray(mesh.point_data[look.SHADE], float)
+        n_pts = mesh.n_points
+        base = np.empty((n_pts, 3))
+        args = self._body_colors(mesh)
+        if "cmap" in args:
+            ids = np.asarray(mesh.cell_data[geo.BODY])
+            f = np.asarray(mesh.faces).reshape(-1, 4)[:, 1:]
+            pid = np.zeros(n_pts, int)
+            pid[f.ravel()] = np.repeat(ids, 3)
+            table = np.array([QtGui.QColor(c).getRgbF()[:3]
+                              for c in args["cmap"]])
+            base[:] = table[np.clip(pid, 0, len(table) - 1)]
+        else:
+            base[:] = QtGui.QColor(vp.COL_BODY).getRgbF()[:3]
+        return np.clip(base * k[:, None] * 255.0, 0, 255).astype(np.uint8)
+
+    def body_style(self, mesh) -> dict:
+        """One colour for each body when the mesh has more than one (for
+        example after «Split»). The list «Bodies to export» uses the same
+        colours (body_color). Also the visual style and the shade."""
+        args = self._body_colors(mesh)
+        style = self.style
+        shaded = mesh.point_data.get(look.SHADE) is not None
+        if self._vtk:
+            if style.startswith("wireframe") and look.hides_lines(style):
+                # The hidden-line pass of VTK draws the visible edges of a
+                # body in wireframe (renderer_hlr).
+                args.update(style="wireframe", line_width=1.0)
+            elif shaded:
+                mesh.point_data["ShadeRGB"] = self._vtk_rgb(mesh)
+                args = {"scalars": "ShadeRGB", "rgb": True,
+                        "preference": "point"}
+            return args
+        if style.startswith("wireframe"):
+            args = {"depth_only": True}
+        elif shaded:
+            args["shade"] = look.SHADE
+        return args
+
+    def _show_edges(self, mesh) -> None:
+        """The edge layers of the style: "edges" (the edges you see, or all
+        edges in «Wireframe») and "hidden" (the edges behind the surfaces,
+        faint). VTK draws the visible edges itself in the other styles
+        (show_edges of the surface, or its hidden-line pass)."""
+        style = self.style
+        if not look.has_edges(style):
+            return
+        need_vis = not self._vtk or style == "wireframe"
+        need_hidden = look.shows_hidden(style)
+        if not (need_vis or need_hidden):
+            return
+        lines = look.edges(mesh, geo.BODY)
+        if lines is None:
+            return
+        p = self.plotter
+        if need_vis:
+            if style.startswith("wireframe"):
+                colour = self._body_colors(lines)
+                if "color" in colour:
+                    colour = {"color": COL_WIRE}
+            else:
+                colour = {"color": COL_EDGE}
+            extra = {} if self._vtk else {"overlay": look.hides_lines(style)}
+            self.actors["edges"] = p.add_mesh(
+                lines, name="edges", reset_camera=False, line_width=1.0,
+                **colour, **extra)
+        if need_hidden:
+            extra = {} if self._vtk else {"xray": True}
+            a = p.add_mesh(lines, name="hidden", reset_camera=False,
+                           line_width=1.0, color=COL_HIDDEN,
+                           opacity=HIDDEN_OPACITY, **extra)
+            if self._vtk:
+                self._to_top(a)
+            self.actors["hidden"] = a
+
+    def _to_top(self, actor) -> None:
+        """VTK: move the actor to a renderer on top of the scene (layer 1,
+        with its own depth): it shows through the surfaces."""
+        try:
+            import vtk
+            p = self.plotter
+            if self._top is None:
+                top = vtk.vtkRenderer()
+                top.SetLayer(1)
+                top.InteractiveOff()
+                top.SetActiveCamera(p.renderer.GetActiveCamera())
+                rw = p.render_window
+                rw.SetNumberOfLayers(max(2, rw.GetNumberOfLayers()))
+                rw.AddRenderer(top)
+                self._top = top
+            p.renderer.RemoveActor(actor)
+            self._top.AddActor(actor)
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    def _drop(self, key: str):
+        if self._top is not None and key in self.actors:
+            item = self.actors[key]
+            for a in (item if isinstance(item, list) else [item]):
+                try:
+                    self._top.RemoveActor(a)
+                except Exception:                           # noqa: BLE001
+                    pass
+        super()._drop(key)
 
     def set_visible(self, key: str, visible: bool):
         super().set_visible(key, visible)
         if key == "body":               # the highlight goes with the body
             super().set_visible("selected", visible)
+            super().set_visible("edges", visible)
+            super().set_visible("hidden", visible)
 
     def show_selected(self, mesh) -> None:
         """Highlight the selected bodies: an orange, half-transparent copy
@@ -367,16 +600,27 @@ class MeshFixWindow(QtWidgets.QMainWindow):
 
         self.btn_export = QtWidgets.QPushButton("Export…")
         self.btn_export.setToolTip(
-            "Save the mesh: STL, 3MF, OBJ, PLY, OFF, glTF or VTK. The "
-            "extension selects the format. A format without a unit gets the "
-            "units of the input file; 3MF is in mm, glTF in m. 3MF, OBJ, "
-            "ASCII STL, glTF and VTK keep the bodies apart; the other "
+            "Save the mesh to one file: STL, 3MF, OBJ, PLY, OFF, glTF or "
+            "VTK. The extension selects the format. A format without a unit "
+            "gets the units of the input file; 3MF is in mm, glTF in m. 3MF, "
+            "OBJ, ASCII STL, glTF and VTK keep the bodies apart; the other "
             "formats merge them.\nOnly for STL and glTF (float32 "
             "coordinates): the program first moves the points that the "
             "rounding would join or make into a flat triangle, by about "
-            "0.001 mm (the step «STL-safe output»).")
+            "0.001 mm (the step «STL-safe output»). Where two bodies touch, "
+            "it also moves their points apart.\nFor a file for each body, "
+            "use «Export Each Body».")
         self.btn_export.clicked.connect(self.export_dialog)
         bar.addWidget(self.btn_export)
+        self.menu_each = self._build_each_menu()
+        self.btn_each = QtWidgets.QPushButton("Export Each Body")
+        self.btn_each.setToolTip(
+            "Save each body to a file of its own, with the name of the "
+            "body: select the format, then the folder. Only the checked "
+            "bodies of «Bodies to export». After a change of the model, the "
+            "names end with _repaired.")
+        self.btn_each.setMenu(self.menu_each)
+        bar.addWidget(self.btn_each)
         bar.addSeparator()
 
         self.btn_undo = QtWidgets.QPushButton("Undo")
@@ -391,6 +635,12 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         self.split = split
         self.view = MeshViewport()
+        # The look of the last session (View > Visual Style, Ambient
+        # Occlusion, Cavity).
+        style = str(self.store.value("visual_style", look.DEFAULT_STYLE))
+        self.view.style = style if style in look.STYLE_KEYS else look.DEFAULT_STYLE
+        self.view.ao = self.store.value("ambient_occlusion", False) in (True, "true")
+        self.view.cavity = self.store.value("cavity", False) in (True, "true")
         # A click (no drag) on a body selects it in the list (Ctrl: add or
         # remove). A drag still turns the camera.
         self._press_at = None
@@ -418,6 +668,17 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         self.busy.setTextVisible(False)
         self.busy.hide()
         sb.addWidget(self.busy)
+        # The bar of the shade (View > Ambient Occlusion, Cavity): computed
+        # in a thread, the window stays free.
+        self.shade_bar = QtWidgets.QProgressBar()
+        self.shade_bar.setRange(0, 0)
+        self.shade_bar.setMaximumWidth(120)
+        self.shade_bar.setTextVisible(False)
+        self.shade_bar.setToolTip("Computing the shade of the model "
+                                  "(ambient occlusion, cavity)")
+        self.shade_bar.hide()
+        sb.addPermanentWidget(self.shade_bar)
+        self.view.shade_busy.connect(self.shade_bar.setVisible)
         sb.addWidget(self.lbl_step, 1)
         self.lbl_3d = QtWidgets.QLabel("")
         sb.addPermanentWidget(self.lbl_3d)
@@ -519,12 +780,6 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         drow.addWidget(self.btn_delete)
         drow.addStretch(1)
         inner.addLayout(drow)
-        self.chk_each = QtWidgets.QCheckBox("A file for each body")
-        self.chk_each.setToolTip(
-            "Export each selected body to a file of its own: "
-            "<name>_<body>.<extension> in the selected folder. Without a "
-            "check: one file with all selected bodies.")
-        inner.addWidget(self.chk_each)
         lay.addWidget(self.bodies_panel)
         self.bodies_panel.setVisible(False)
         self._unchecked: set = set()       # names of bodies without a check
@@ -591,7 +846,6 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         on = self.export_selection()
         self._unchecked = {nm for i, nm in enumerate(names) if i not in on}
         self.lbl_bodies.setText(f"{len(on)} / {len(names)}" if names else "")
-        self.chk_each.setEnabled(len(on) > 1)
         if update_view:
             self._show_bodies()
             if hasattr(self, "view"):
@@ -646,6 +900,41 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         self.chk_section_flip.toggled.connect(
             lambda _v: self._section_timer.start())
         return bar
+
+    def set_style(self, style: str) -> None:
+        """View > Visual Style: shaded or wireframe, with or without the
+        edges (Ctrl+4 ... Ctrl+9)."""
+        if style not in look.STYLE_KEYS:
+            return
+        self.store.setValue("visual_style", style)
+        if self.act_style[style].isChecked() is False:
+            self.act_style[style].setChecked(True)
+        with self._busy():
+            self.view.set_look(style=style)
+
+    def set_shade(self, ao: bool | None = None,
+                  cavity: bool | None = None) -> None:
+        """View > Ambient Occlusion, Cavity: each one on or off."""
+        if ao is not None:
+            self.store.setValue("ambient_occlusion", bool(ao))
+        if cavity is not None:
+            self.store.setValue("cavity", bool(cavity))
+        with self._busy():
+            self.view.set_look(ao=ao, cavity=cavity)
+
+    def _busy(self):
+        """The wait cursor while the view draws the edges of a large
+        model (the shade has its own bar, see shade_bar)."""
+
+        class _Busy:
+            def __enter__(self):
+                QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+
+            def __exit__(self, *_exc):
+                QtWidgets.QApplication.restoreOverrideCursor()
+                return False
+
+        return _Busy()
 
     def set_section(self, on: bool) -> None:
         """Turn the section view on or off (View > Section View, Ctrl+K)."""
@@ -873,6 +1162,18 @@ class MeshFixWindow(QtWidgets.QMainWindow):
             out.field_data[geo.UNIT] = np.asarray(mesh.field_data[geo.UNIT])
         return out
 
+    def _build_each_menu(self) -> QtWidgets.QMenu:
+        """The formats of «Export Each Body» (the button and File > Export
+        Each Body). A format asks for the folder, then writes the files."""
+        menu = QtWidgets.QMenu("Export Each Body", self)
+        self.act_each: dict = {}
+        for key, text in geo.export_filters(1):
+            act = menu.addAction(text)
+            act.triggered.connect(
+                lambda _=False, k=key: self.export_each_dialog(k))
+            self.act_each[key] = act
+        return menu
+
     def _build_menu(self):
         mb = self.menuBar()
         m = mb.addMenu("&File")
@@ -882,6 +1183,7 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         self.act_add.setShortcut(QtGui.QKeySequence("Ctrl+Shift+O"))
         self.act_export = m.addAction("Export…", self.export_dialog)
         self.act_export.setShortcut(QtGui.QKeySequence("Ctrl+E"))
+        m.addMenu(self.menu_each)
         m.addSeparator()
         # The size of the triangles that the program makes for a STEP file.
         detail = m.addMenu("STEP Detail")
@@ -927,6 +1229,39 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         self.act_section.setToolTip(
             "Cut the model with a plane and look inside")
         self.act_section.toggled.connect(self.set_section)
+        m.addSeparator()
+        # The look of the model (look.py): the visual style, and two
+        # separate shades on top of it.
+        vis = m.addMenu("Visual Style")
+        vis.setToolTipsVisible(True)
+        self.style_group = QtGui.QActionGroup(self)
+        self.act_style = {}
+        for key, text, keys, tip in look.STYLES:
+            act = vis.addAction(text)
+            act.setCheckable(True)
+            act.setChecked(key == self.view.style)
+            act.setShortcut(QtGui.QKeySequence(keys))
+            act.setToolTip(tip)
+            act.triggered.connect(lambda _=False, k=key: self.set_style(k))
+            self.style_group.addAction(act)
+            self.act_style[key] = act
+        m.setToolTipsVisible(True)
+        self.act_ao = m.addAction("Ambient Occlusion")
+        self.act_ao.setCheckable(True)
+        self.act_ao.setChecked(self.view.ao)
+        self.act_ao.setShortcut(QtGui.QKeySequence("Ctrl+Shift+A"))
+        self.act_ao.setToolTip(
+            "Make the places that the light cannot easily reach darker: "
+            "gaps, inner corners, holes. Only with a shaded style.")
+        self.act_ao.toggled.connect(lambda on: self.set_shade(ao=on))
+        self.act_cavity = m.addAction("Cavity")
+        self.act_cavity.setCheckable(True)
+        self.act_cavity.setChecked(self.view.cavity)
+        self.act_cavity.setShortcut(QtGui.QKeySequence("Ctrl+Shift+C"))
+        self.act_cavity.setToolTip(
+            "Make the concave edges darker and the convex edges lighter. "
+            "Only with a shaded style.")
+        self.act_cavity.toggled.connect(lambda on: self.set_shade(cavity=on))
         m.addSeparator()
         lang = m.addMenu("Language")
         self.lang_group = QtGui.QActionGroup(self)
@@ -1009,6 +1344,8 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         self.btn_export.setEnabled(idle and has and (
             not hasattr(self, "lst_bodies") or self.lst_bodies.count() == 0
             or bool(self.export_selection())))
+        self.btn_each.setEnabled(self.btn_export.isEnabled())
+        self.menu_each.setEnabled(self.btn_export.isEnabled())
         self.btn_undo.setEnabled(idle and bool(self.history))
         if hasattr(self, "btn_delete"):
             sel = len(self.selected_bodies())
@@ -1121,7 +1458,8 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         self._note(tr("Failed: {message}", message=message))
         title = {"load": tr("Open failed"),
                  "split": tr("Split failed"),
-                 "delete": tr("Delete failed")}.get(job, tr("Repair failed"))
+                 "delete": tr("Delete failed"),
+                 "each": tr("Export failed")}.get(job, tr("Repair failed"))
         QtWidgets.QMessageBox.critical(self, title, message)
 
     @QtCore.Slot(object)
@@ -1142,6 +1480,8 @@ class MeshFixWindow(QtWidgets.QMainWindow):
             self._units_done(result)
         elif job == "check":
             self._export_checked(result)
+        elif job == "each":
+            self._each_done(result)
 
     # ------------------------------------------------------------------ open
     def _pick_files(self, title: str) -> list:
@@ -1445,15 +1785,23 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         self._sync()
 
     # ---------------------------------------------------------------- export
+    def _export_folder(self) -> str:
+        return str(self.store.value("export_folder",
+                                    str(self.path.parent if self.path
+                                        else Path.home())))
+
+    def _export_tag(self) -> str:
+        """"_repaired" after a change of the loaded model (a repair, a
+        split, a delete...), else ""."""
+        changed = self.repaired is not None or self.state is not self.loaded
+        return "_repaired" if changed else ""
+
     def export_dialog(self):
+        """Export to one file: the save dialog gives the name and the
+        format."""
         if self.state is None or self.busy_now:
             return
-        folder = self.store.value("export_folder",
-                                  str(self.path.parent if self.path
-                                      else Path.home()))
-        stem = self.path.stem if self.path else "mesh"
-        if self.repaired is not None or self.state is not self.loaded:
-            stem += "_repaired"
+        stem = (self.path.stem if self.path else "mesh") + self._export_tag()
         key = str(self.store.value("export_format", "stl") or "stl")
         if key not in geo.FORMATS:
             key = "stl"
@@ -1462,36 +1810,47 @@ class MeshFixWindow(QtWidgets.QMainWindow):
             self._say(tr("No body to export: check a body in «Bodies to "
                          "export»"))
             return
-        n = geo.body_count(mesh)
-        each = n > 1 and self.chk_each.isChecked()
-        filters = geo.export_filters(1 if each else n)
+        filters = geo.export_filters(geo.body_count(mesh))
         texts = [text for _k, text in filters]
         chosen = dict(filters)[key]
         path, picked = QtWidgets.QFileDialog.getSaveFileName(
             self, tr("Export"),
-            str(Path(folder) / (stem + geo.FORMATS[key].suffix)),
+            str(Path(self._export_folder()) / (stem + geo.FORMATS[key].suffix)),
             ";;".join(texts), chosen)
         if path:
             keys = [k for k, text in filters if text == picked]
-            fmt = keys[0] if keys else None
-            if each:
-                self.export_bodies(path, fmt)
-            else:
-                self.export_file(path, fmt)
+            self.export_file(path, keys[0] if keys else None)
 
-    def export_bodies(self, path, fmt: str | None = None) -> list:
-        """Write each body to a file of its own: <name>_<body><suffix> in
-        the folder of `path` (meshfix.check.save_bodies). Files that are
-        there already: one question. Returns the paths ([] on an error or
-        a cancel)."""
+    def export_each_dialog(self, fmt: str = "stl"):
+        """«Export Each Body» in the format `fmt`: the folder dialog, then
+        export_each()."""
+        if self.state is None or self.busy_now:
+            return
+        if self.export_mesh() is None:
+            self._say(tr("No body to export: check a body in «Bodies to "
+                         "export»"))
+            return
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self, tr("Export each body ({format}): select a folder",
+                     format=geo.format_label(fmt)), self._export_folder())
+        if folder:
+            self.export_each(folder, fmt)
+
+    def export_each(self, folder, fmt: str = "stl") -> list:
+        """Write each checked body to a file of its own in `folder`, with
+        the name of the body (meshfix.check.each_body_files): <name>.<ext>,
+        or <name>_repaired.<ext> after a change of the model. Files that are
+        there already: one question. The write and the check of each file
+        run in the worker thread, with a percent bar. Returns the paths
+        ([] on a cancel)."""
         mesh = self.export_mesh()
-        if mesh is None:
+        if mesh is None or self.busy_now:
             return []
-        path = Path(path)
-        if path.suffix.lower() not in geo.WRITERS:
-            path = Path(str(path) + geo.FORMATS[fmt or "stl"].suffix)
-        source = self.path.stem if self.path else ""
-        files = geo.body_file_names(mesh, path, source)
+        folder = Path(folder)
+        form = geo.FORMATS[fmt]
+        stem = self.path.stem if self.path else "mesh"
+        files = geo.each_body_files(mesh, folder, form.suffix,
+                                    self._export_tag(), stem)
         there = [f for f in files if f.exists()]
         if there:
             answer = QtWidgets.QMessageBox.question(
@@ -1500,42 +1859,40 @@ class MeshFixWindow(QtWidgets.QMainWindow):
                    "Replace them?", n=len(there), first=there[0].name))
             if answer != QtWidgets.QMessageBox.Yes:
                 return []
-        try:
-            form = geo.format_for(path, fmt)
-            done = geo.save_bodies(mesh, path, form,
-                                   unit_m=self.factor, source_stem=source)
-        except Exception as exc:                          # noqa: BLE001
-            QtWidgets.QMessageBox.critical(self, tr("Export failed"), str(exc))
-            return []
-        self.store.setValue("export_folder", str(path.parent))
+        self.store.setValue("export_folder", str(folder))
         self.store.setValue("export_format", form.key)
+        self.export_check = None
+        factor = self.factor
+        n = len(files)
+
+        def job(_meshes, say):
+            def wrote(i, _n, file):
+                say(tr("Writing {name}…", name=file.name), 0.5 * i / n)
+            done = geo.save_bodies(mesh, None, form, unit_m=factor,
+                                   files=files, progress=wrote)
+            checks = []
+            for i, (file, _info, body) in enumerate(done):
+                say(tr("Checking {name}…", name=file.name), 0.5 + 0.5 * i / n)
+                checks.append((file, geo.diagnose(body),
+                               geo.diagnose(geo.load_surface(str(file)))))
+            return form, folder, done, checks
+        self._start("each", job, tr("Exporting {n} files…", n=n))
+        return files
+
+    def _each_done(self, result):
+        """The files of «Export Each Body» are written and checked."""
+        form, folder, done, checks = result
         self.export_info = done[-1][1] if done else None
         text = tr("Exported {n} files ({format}, {units}) to {folder}",
                   n=len(done), format=geo.format_label(form),
                   units=done[0][1].unit if done else "",
-                  folder=str(path.parent))
+                  folder=str(folder))
         self._say(text)
         self._note(text)
         for file, _info, body in done:
             self._note(tr("  {name}: {n} triangles", name=file.name,
                           n=_num(body.n_cells)))
-        self._check_exports([(file, body) for file, _i, body in done])
-        return [file for file, _i, _b in done]
-
-    def _check_exports(self, items):
-        """Read each written body file again and check it against its body
-        (worker thread). The result: the same as _check_export."""
-        self.export_check = None
-
-        def job(_meshes, say):
-            out = []
-            for file, body in items:
-                say(tr("Checking {name}…", name=file.name))
-                out.append((file, geo.diagnose(body),
-                            geo.diagnose(geo.load_surface(str(file)))))
-            return out
-        self._start("check", job, tr("Checking {name}…",
-                                     name=tr("{n} files", n=len(items))))
+        self._export_checked(checks)
 
     def export_file(self, path, fmt: str | None = None) -> Path | None:
         """Write the current mesh to `path`. The format: `fmt` (a key of
@@ -1601,6 +1958,9 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         self.export_checks = [got for _p, _w, got in results]
         bad = [text for text in map(self._export_checked_one, results)
                if text]
+        if len(results) > 1 and not bad:
+            self._say(tr("Check of {n} files: the same as the mesh",
+                         n=len(results)))
         if bad:
             more = (tr("\n\n{n} more files have problems (see the log).",
                        n=len(bad) - 1) if len(bad) > 1 else "")
