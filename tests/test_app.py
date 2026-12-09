@@ -878,6 +878,13 @@ def part_look(win):
          if look.SHADE in body.point_data else None)
     foot_mm = mm_grid((33.5, 35.5), (12.0, 28.0), 8.0)
     far_mm = mm_grid((2.0, 6.0), (12.0, 28.0), 8.0)
+    if pixel and not (v._fx and v.plotter.effects_ok) and sys.platform != "win32":
+        # The adapter of a macOS or Linux runner can be without it: then
+        # the view shows the shade per vertex (the checks below). Windows
+        # (a GPU, WARP or the CPU renderer) must draw it.
+        print("  note: no shade per pixel on this adapter:",
+              getattr(v.plotter.gpu, "effects_error", None))
+        pixel = False
     if pixel:
         check("AO: foamview draws it for each pixel, no shade per vertex",
               v._fx and v.actors["body"].style.get("effects") and k is None
