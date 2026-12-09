@@ -3,6 +3,24 @@ VTK): open a mesh, see its problems in 3D, repair it, and export it.
 
 The program does not need Python.
 
+## What is new in 0.4.12
+
+- Help > Check for Updates…: the program looks for a newer version at
+  once and tells you the answer. When there is a newer version, one click
+  updates the program, as a click on the badge in the right corner of the
+  menu bar does. When the program already knows a newer version, the
+  command is «Update to X…».
+- The look of the model (View > Visual Style, Ambient Occlusion, Cavity)
+  is now in the shared package foamview: foamview.look, and
+  Viewport.set_look, LookMenu and shade_bar in foamview.viewport.
+  OpenFOAM Studio uses the same code, thus both programs show a model in
+  the same way.
+- The check boxes of the problem layers show a count in the number format
+  of the language: «1,234» in English, «1 234» in Ukrainian.
+- The probe of the 3D view in a child process of an installed program
+  writes its answer also when the program has no console
+  (foamview.level.probe_main).
+
 ## What is new in 0.4.11
 
 - View > Ambient Occlusion and View > Cavity: the 3D view now draws the
