@@ -3,6 +3,30 @@ VTK): open a mesh, see its problems in 3D, repair it, and export it.
 
 The program does not need Python.
 
+## What is new in 0.4.13
+
+- The program starts faster. A start window with a progress bar shows
+  at once, and the main window loads behind it. The program loads only
+  the parts of VTK that it uses. The program no longer looks for all the
+  graphics adapters at each start: it keeps the last answer, and it does
+  the search again in the background 10 seconds after the start. When
+  the adapters changed, the next start makes the full selection again.
+- View > Section View is fast: the graphics card cuts the model at the
+  plane for each pixel, thus the slider moves at once also on a model of
+  2 million triangles (about 0.02 s for each move, before about 1 s).
+  The CPU and VTK views cut the mesh as before.
+- Edit > Keyboard Shortcuts…: a table of all the commands of the menus,
+  with a find field. Push the new keys to set a shortcut. When a key
+  belongs to a different command, the key moves to this command, and the
+  dialog tells you which command lost it. «Default» and «Reset All» set
+  the default keys again. The program keeps your keys.
+- View > Render Settings…: anti-aliasing (off, 2×, 4× or 8×, when the
+  graphics card can do it), smooth shading, and the width of the edge
+  lines. Smooth shading is now on by default: round surfaces look round,
+  and edges sharper than 45° stay sharp.
+- The edge lines no longer show as dashes at the outline of the model:
+  the surfaces are now a small distance behind the lines.
+
 ## What is new in 0.4.12
 
 - Help > Check for Updates…: the program looks for a newer version at
