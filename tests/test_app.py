@@ -1019,7 +1019,8 @@ def part_render(win):
           dlg.values())
     dlg.deleteLater()
     win.set_style("shaded")
-    pump(100)
+    lm.apply_render(samples=4, smooth=False, edge_width=1.0)  # flat first:
+    pump(300)                                   # smooth is the default
     flat = (v.plotter.screenshot(None, return_img=True)
             if hasattr(v.plotter, "view_proj") else None)
     lm.apply_render(samples=8, smooth=True, edge_width=2.0)
@@ -1078,7 +1079,7 @@ def part_shortcuts(win):
     dlg.edit.setKeySequence(seq("Ctrl+E"))
     check("shortcuts: a used key moves, the other command has none",
           dlg.keys["&View/Section View"] == "Ctrl+E"
-          and dlg.keys["&File/Export…"] == "" and "Ctrl+E" in dlg.note.text(),
+          and dlg.keys["&File/Export…"] == "" and seq("Ctrl+E").toString(seq.NativeText) in dlg.note.text(),
           (dlg.keys["&File/Export…"], dlg.note.text()))
     sc.save(mb, win.store, dlg.keys)
     dlg.deleteLater()
