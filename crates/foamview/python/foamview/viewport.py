@@ -192,6 +192,10 @@ class Viewport(QtWidgets.QWidget):
     _top = None                         # VTK: the renderer of the x-ray lines
     _shown = None                       # the last mesh of show_body
     _fx = False                         # foamview draws the shade (per pixel)
+    # View > Render Settings (RenderDialog): smooth shading of the curved
+    # surfaces, the width of the edge lines in px.
+    smooth = True
+    edge_width = 1.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -481,6 +485,7 @@ class Viewport(QtWidgets.QWidget):
                 prop = self.actors["body"].GetProperty()
                 prop.SetEdgeVisibility(True)
                 prop.SetEdgeColor(QtGui.QColor(COL_EDGE).getRgbF()[:3])
+                prop.SetLineWidth(float(self.edge_width))
             except Exception:                               # noqa: BLE001
                 pass
         self._show_edges(lines_of)
@@ -505,9 +510,18 @@ class Viewport(QtWidgets.QWidget):
             return
         if "Normals" not in mesh.point_data:
             mesh = geo.display_mesh(mesh)
+        # Smooth shading: foamview takes the normals of the mesh (above);
+        # VTK gets them too, with the Gouraud light set after add_mesh
+        # (smooth_shading=True of pyvista computes other normals).
         self.actors["body"] = self.plotter.add_mesh(
-            mesh, smooth_shading=False, specular=0.3, show_edges=False,
-            name="body", reset_camera=False, **self.body_style(mesh))
+            mesh, smooth_shading=self.smooth and not self._vtk, specular=0.3,
+            show_edges=False, name="body", reset_camera=False,
+            **self.body_style(mesh))
+        if self.smooth and self._vtk:
+            try:
+                self.actors["body"].prop.interpolation = "gouraud"
+            except Exception:                               # noqa: BLE001
+                pass
         self.set_visible("body", self.chk["body"].isChecked())
         self._body_bounds = tuple(mesh.bounds)
         # Лінійка живе разом із тілом: габарит міняється від кожного
@@ -675,25 +689,51 @@ class Viewport(QtWidgets.QWidget):
                 colour = {"color": COL_EDGE}
             extra = {} if self._vtk else {"overlay": look.hides_lines(style)}
             self.actors["edges"] = p.add_mesh(
-                lines, name="edges", reset_camera=False, line_width=1.0,
-                **colour, **extra)
+                lines, name="edges", reset_camera=False,
+                line_width=float(self.edge_width), **colour, **extra)
         if need_hidden:
             extra = {} if self._vtk else {"xray": True}
             a = p.add_mesh(lines, name="hidden", reset_camera=False,
-                           line_width=1.0, color=COL_HIDDEN,
+                           line_width=float(self.edge_width), color=COL_HIDDEN,
                            opacity=HIDDEN_OPACITY, **extra)
             if self._vtk:
                 self._to_top(a)
             self.actors["hidden"] = a
 
+    @property
+    def can_samples(self) -> bool:
+        """The renderer can change its anti-aliasing (foamview on a GPU)."""
+        return (hasattr(self.plotter, "set_samples") and self.level is not None
+                and self.level.level != "cpu")
+
+    def set_render(self, smooth: bool | None = None,
+                   edge_width: float | None = None,
+                   samples: int | None = None) -> None:
+        """View > Render Settings: smooth shading, the edge width, the
+        anti-aliasing (1, 2, 4, 8 samples; foamview on a GPU only). None
+        keeps the value. The model is drawn again."""
+        again = False
+        if smooth is not None and bool(smooth) != self.smooth:
+            self.smooth = bool(smooth)
+            again = True
+        if edge_width is not None and float(edge_width) != self.edge_width:
+            self.edge_width = float(edge_width)
+            again = True
+        if samples is not None and self.can_samples:
+            self.plotter.set_samples(int(samples))
+        if again and self._shown is not None:
+            self.show_body(self._shown)
+        else:
+            self.plotter.render()
+
     def _to_top(self, actor) -> None:
         """VTK: move the actor to a renderer on top of the scene (layer 1,
         with its own depth): it shows through the surfaces."""
         try:
-            import vtk
+            from vtkmodules.vtkRenderingCore import vtkRenderer
             p = self.plotter
             if self._top is None:
-                top = vtk.vtkRenderer()
+                top = vtkRenderer()
                 top.SetLayer(1)
                 top.InteractiveOff()
                 top.SetActiveCamera(p.renderer.GetActiveCamera())
@@ -891,6 +931,60 @@ class _WaitCursor:
         return False
 
 
+# View > Render Settings: the choices.
+SAMPLES = (1, 2, 4, 8)
+EDGE_WIDTHS = (1.0, 1.5, 2.0, 3.0)
+
+
+class RenderDialog(QtWidgets.QDialog):
+    """View > Render Settings…: the anti-aliasing (samples for each pixel),
+    the smooth shading of curved surfaces, the width of the edge lines."""
+
+    def __init__(self, view: "Viewport", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(tr("Render Settings"))
+        form = QtWidgets.QFormLayout(self)
+        self.cmb_samples = QtWidgets.QComboBox()
+        for n in SAMPLES:
+            self.cmb_samples.addItem(tr("Off") if n == 1 else f"{n}×", n)
+        now = int(getattr(view.plotter, "samples", 4))
+        self.cmb_samples.setCurrentIndex(
+            SAMPLES.index(now) if now in SAMPLES else 2)
+        self.cmb_samples.setEnabled(view.can_samples)
+        self.cmb_samples.setToolTip(
+            tr("Smooth edges: more samples for each pixel make the edges of "
+               "the model less jagged, but the GPU does more work. The GPU "
+               "can use fewer samples than you set.")
+            if view.can_samples else
+            tr("Only when the 3D view draws with a GPU (foamview)"))
+        form.addRow(tr("Anti-aliasing:"), self.cmb_samples)
+        self.chk_smooth = QtWidgets.QCheckBox(tr("Smooth shading"))
+        self.chk_smooth.setChecked(view.smooth)
+        self.chk_smooth.setToolTip(
+            tr("Curved surfaces (holes, fillets, cones) show smooth, not as "
+               "flat facets. Sharp edges stay sharp (angle more than 45°)."))
+        form.addRow("", self.chk_smooth)
+        self.cmb_edge = QtWidgets.QComboBox()
+        for w in EDGE_WIDTHS:
+            self.cmb_edge.addItem(f"{w:g} px", w)
+        self.cmb_edge.setCurrentIndex(
+            EDGE_WIDTHS.index(view.edge_width)
+            if view.edge_width in EDGE_WIDTHS else 0)
+        self.cmb_edge.setToolTip(
+            tr("The width of the edge lines of the styles with edges"))
+        form.addRow(tr("Edge width:"), self.cmb_edge)
+        bb = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+
+    def values(self) -> dict:
+        return {"samples": int(self.cmb_samples.currentData()),
+                "smooth": self.chk_smooth.isChecked(),
+                "edge_width": float(self.cmb_edge.currentData())}
+
+
 class LookMenu(QtCore.QObject):
     """The commands of the look of a Viewport in a menu of the window:
     Visual Style (a submenu, Ctrl+4 ... Ctrl+9, the shortcuts of Autodesk
@@ -903,7 +997,8 @@ class LookMenu(QtCore.QObject):
     (restore), before the model shows.
     """
 
-    SETTINGS = ("visual_style", "ambient_occlusion", "cavity")
+    SETTINGS = ("visual_style", "ambient_occlusion", "cavity",
+                "render_samples", "render_smooth", "render_edge_width")
 
     def __init__(self, menu: QtWidgets.QMenu, view: Viewport, store=None,
                  parent=None):
@@ -942,6 +1037,11 @@ class LookMenu(QtCore.QObject):
             "Make the concave edges darker and the convex edges lighter. "
             "Only with a shaded style.")
         self.act_cavity.toggled.connect(lambda on: self.set_shade(cavity=on))
+        self.act_render = menu.addAction("Render Settings…")
+        self.act_render.setToolTip(
+            "The anti-aliasing, the smooth shading of curved surfaces and "
+            "the width of the edge lines")
+        self.act_render.triggered.connect(self.edit_render)
 
     def _get(self, key: str, default):
         if self.store is None:
@@ -962,6 +1062,38 @@ class LookMenu(QtCore.QObject):
         self.view.style = style if style in look.STYLE_KEYS else look.DEFAULT_STYLE
         self.view.ao = _flag(self._get("ambient_occlusion", False))
         self.view.cavity = _flag(self._get("cavity", False))
+        self.view.smooth = _flag(self._get("render_smooth", True))
+        try:
+            width = float(self._get("render_edge_width", 1.0))
+        except (TypeError, ValueError):
+            width = 1.0
+        self.view.edge_width = width if width in EDGE_WIDTHS else 1.0
+        try:
+            samples = int(self._get("render_samples", 4))
+        except (TypeError, ValueError):
+            samples = 4
+        if hasattr(self.view.plotter, "set_samples"):
+            # Before the renderer is made (at the start): no new renderer.
+            self.view.plotter.set_samples(samples if samples in SAMPLES else 4)
+
+    def edit_render(self) -> bool:
+        """View > Render Settings…: the dialog; OK sets and keeps the
+        values. True when the person pushed OK."""
+        dlg = RenderDialog(self.view, self.parent() if isinstance(
+            self.parent(), QtWidgets.QWidget) else None)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return False
+        self.apply_render(**dlg.values())
+        return True
+
+    def apply_render(self, samples: int, smooth: bool,
+                     edge_width: float) -> None:
+        self._put("render_samples", int(samples))
+        self._put("render_smooth", bool(smooth))
+        self._put("render_edge_width", float(edge_width))
+        with _WaitCursor():
+            self.view.set_render(smooth=smooth, edge_width=edge_width,
+                                 samples=samples)
 
     def set_style(self, style: str) -> None:
         """Visual Style: shaded or wireframe, with or without the edges."""

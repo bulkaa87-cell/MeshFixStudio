@@ -88,7 +88,8 @@ class GpuWidget(QtWidgets.QWidget):
         lv = self.pl.level
         hwnd = int(self.winId()) if self._native else None
         try:
-            return v3.make_renderer(lv, hwnd, w, h, font, kind=self._kind or "win32")
+            return v3.make_renderer(lv, hwnd, w, h, font, kind=self._kind or "win32",
+                                    samples=self._samples())
         except BaseException as exc:                      # noqa: BLE001
             if not v3.gpu_failed(exc):
                 raise
@@ -100,7 +101,7 @@ class GpuWidget(QtWidgets.QWidget):
             # off-screen, розтягнутий QPainter'ом.
             try:
                 r = v3.make_renderer(v3.Level(lv.level, note=lv.note), hwnd, w, h, font,
-                                     kind=self._kind or "win32")
+                                     kind=self._kind or "win32", samples=self._samples())
                 self.setToolTip(tr("3D: {backend} did not give a window "
                                    "surface ({error}); drawing with "
                                    "{adapter}", backend=lv.backend,
@@ -114,7 +115,7 @@ class GpuWidget(QtWidgets.QWidget):
             # Без поверхні — той самий адаптер, кадр у памʼять.
             self._go_offscreen()
             try:
-                return v3.make_renderer(lv, None, w, h, font)
+                return v3.make_renderer(lv, None, w, h, font, samples=self._samples())
             except BaseException as exc:                  # noqa: BLE001
                 if not v3.gpu_failed(exc):
                     raise
@@ -123,6 +124,19 @@ class GpuWidget(QtWidgets.QWidget):
             self._to_cpu(tr("{text} was not created: {error}", text=lv.text(), error=self.error))
             return v3.make_renderer(self.pl.level, None, w, h, font)
         return None
+
+    def _samples(self) -> int:
+        return int(getattr(self.pl, "samples", 4))
+
+    def remake(self):
+        """A new renderer on the same adapter (another anti-aliasing):
+        the layers of the scene live in the Plotter, upload_all puts them
+        on the new one."""
+        if self.gpu is None:
+            return
+        self.gpu = None
+        self._ensure()
+        self.update()
 
     def _ensure(self):
         if self.gpu is not None or v3._fv is None:

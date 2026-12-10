@@ -15,6 +15,9 @@ struct Globals {
     proj: mat4x4<f32>,
     inv_proj: mat4x4<f32>,
     fx: vec4<f32>,
+    // The section plane: a layer with extra.z = 1 is not drawn where
+    // dot(clip.xyz, point) > clip.w. Off: (0, 0, 0, 1).
+    clip: vec4<f32>,
 };
 
 // Number of colours in the colour table of a layer (lut). Keep it equal to
@@ -35,7 +38,7 @@ struct Layer {
     nan: vec4<f32>,
     // x: 1 = the vertices have a shade (location 3), a factor of the colour
     // (ambient occlusion, cavity). y: 1 = the layer has the screen-space
-    // shade (fx.wgsl, fx_factor).
+    // shade (fx.wgsl, fx_factor). z: 1 = the section plane cuts the layer.
     extra: vec4<f32>,
     lut: array<vec4<f32>, 256>,
 };
@@ -49,6 +52,11 @@ fn finish(c: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(select(c.rgb, lin, g.viewport.w > 0.5), c.a);
 }
 @group(1) @binding(0) var<uniform> layer: Layer;
+
+// True: the point `w` (world) of this layer is behind the section plane.
+fn cut_away(w: vec3<f32>) -> bool {
+    return layer.extra.z > 0.5 && dot(g.clip.xyz, w) > g.clip.w;
+}
 // The result of fx.wgsl (fs_blur): r = ambient occlusion (1 = open), g =
 // cavity as 0.5 + value / 2, a = 1 on the layers with effects. A white
 // 1 x 1 texture when the shade is off.
@@ -113,6 +121,7 @@ fn light(base: vec3<f32>, n0: vec3<f32>, vpos: vec3<f32>, amb: f32) -> vec3<f32>
 struct SurfOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) vpos: vec3<f32>,
+    @location(1) wpos: vec3<f32>,
 };
 
 @vertex
@@ -120,11 +129,15 @@ fn vs_surface(@location(0) p: vec3<f32>) -> SurfOut {
     var o: SurfOut;
     o.pos = g.view_proj * vec4<f32>(p, 1.0);
     o.vpos = (g.view * vec4<f32>(p, 1.0)).xyz;
+    o.wpos = p;
     return o;
 }
 
 @fragment
 fn fs_surface(i: SurfOut) -> @location(0) vec4<f32> {
+    if (cut_away(i.wpos)) {
+        discard;
+    }
     let base = layer.color.rgb * fx_factor(i.pos);
     if (layer.params.x < 0.5) {
         return finish(vec4<f32>(base, layer.color.a));
@@ -148,6 +161,7 @@ struct ScalOut {
     @location(1) nrm: vec3<f32>,
     @location(2) s: f32,
     @location(3) k: f32,
+    @location(4) wpos: vec3<f32>,
 };
 
 @vertex
@@ -163,11 +177,15 @@ fn vs_scalar(@location(0) p: vec3<f32>, @location(1) s: f32,
     o.nrm = (g.view * vec4<f32>(n, 0.0)).xyz;
     o.s = s;
     o.k = select(1.0, k, layer.extra.x > 0.5);
+    o.wpos = p;
     return o;
 }
 
 @fragment
 fn fs_scalar(i: ScalOut) -> @location(0) vec4<f32> {
+    if (cut_away(i.wpos)) {
+        discard;
+    }
     let base = lut_color(i.s).rgb * i.k * fx_factor(i.pos);
     if (layer.params.x < 0.5) {
         return finish(vec4<f32>(base, layer.color.a));
@@ -216,11 +234,17 @@ fn gbuf_out(n0: vec3<f32>, vpos: vec3<f32>, z: f32) -> GbufOut {
 
 @fragment
 fn fs_gbuf(i: SurfOut) -> GbufOut {
+    if (cut_away(i.wpos)) {
+        discard;
+    }
     return gbuf_out(normalize(cross(dpdx(i.vpos), dpdy(i.vpos))), i.vpos, i.pos.z);
 }
 
 @fragment
 fn fs_gbuf_s(i: ScalOut) -> GbufOut {
+    if (cut_away(i.wpos)) {
+        discard;
+    }
     let face = normalize(cross(dpdx(i.vpos), dpdy(i.vpos)));
     let ln = length(i.nrm);
     let n = select(face, i.nrm / max(ln, 1e-20), layer.params.w > 0.5 && ln > 1e-20);
@@ -232,6 +256,7 @@ fn fs_gbuf_s(i: ScalOut) -> GbufOut {
 
 struct LineOut {
     @builtin(position) pos: vec4<f32>,
+    @location(0) wpos: vec3<f32>,
 };
 
 fn line_end(vi: u32) -> f32 {
@@ -272,11 +297,15 @@ fn vs_line(@builtin(vertex_index) vi: u32,
            @location(1) b: vec3<f32>) -> LineOut {
     var o: LineOut;
     o.pos = line_clip(vi, a, b);
+    o.wpos = select(a, b, line_end(vi) > 0.5);
     return o;
 }
 
 @fragment
 fn fs_line(i: LineOut) -> @location(0) vec4<f32> {
+    if (cut_away(i.wpos)) {
+        discard;
+    }
     return finish(layer.color);
 }
 
@@ -284,6 +313,7 @@ fn fs_line(i: LineOut) -> @location(0) vec4<f32> {
 struct SLineOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) s: f32,
+    @location(1) wpos: vec3<f32>,
 };
 
 @vertex
@@ -294,11 +324,15 @@ fn vs_sline(@builtin(vertex_index) vi: u32,
     var o: SLineOut;
     o.pos = line_clip(vi, a, b);
     o.s = select(s.x, s.y, line_end(vi) > 0.5);
+    o.wpos = select(a, b, line_end(vi) > 0.5);
     return o;
 }
 
 @fragment
 fn fs_sline(i: SLineOut) -> @location(0) vec4<f32> {
+    if (cut_away(i.wpos)) {
+        discard;
+    }
     return finish(vec4<f32>(lut_color(i.s).rgb, layer.color.a));
 }
 

@@ -27,6 +27,7 @@ The inline comments are in Ukrainian: they come from the source module.
 from __future__ import annotations
 
 import math
+import json
 import os
 import sys
 from pathlib import Path
@@ -137,11 +138,14 @@ class Level:
         return f"Level({self.as_dict()})"
 
 
-def make_renderer(level: Level, hwnd, w: int, h: int, font, kind: str = "win32"):
-    """foamview.Renderer на вибраному адаптері або CpuRenderer."""
+def make_renderer(level: Level, hwnd, w: int, h: int, font, kind: str = "win32",
+                  samples: int = 4):
+    """foamview.Renderer на вибраному адаптері або CpuRenderer. samples:
+    the anti-aliasing (1 = off, 2, 4, 8); the renderer takes the largest
+    count that the adapter can do."""
     if level.level == "cpu":
         return _fv.CpuRenderer(None, w, h, font)
-    return _fv.Renderer(hwnd, w, h, font, kind=kind,
+    return _fv.Renderer(hwnd, w, h, font, samples=int(samples), kind=kind,
                         backend=level.backend, adapter=level.adapter)
 
 
@@ -281,13 +285,51 @@ def candidates(adapters: list[dict]) -> list[Level]:
             + [Level("soft", a["backend"], a["name"]) for a in sw])
 
 
-def _cache_key(adapters: list[dict]) -> str:
-    import json
+def _base_key() -> list:
+    """The part of the cache key that needs no adapter search."""
     import sys
     ver = getattr(_fv, "__version__", "?") if _fv is not None else "-"
+    return [PROBE_VERSION, ver, sys.platform]
+
+
+def _cache_key(adapters: list[dict]) -> str:
+    import json
     rows = sorted((a.get("name", ""), a.get("backend", ""), a.get("device_type", ""),
                    a.get("driver", ""), a.get("driver_info", "")) for a in adapters)
-    return json.dumps([PROBE_VERSION, ver, sys.platform, rows], ensure_ascii=False)
+    return json.dumps(_base_key() + [rows], ensure_ascii=False)
+
+
+# Seconds after the start: then a thread compares the adapters with the
+# cache (recheck_adapters). The search of the adapters takes about 0.7 s;
+# at the start it only made the window come later.
+RECHECK_DELAY = 10.0
+
+
+def recheck_adapters(key: str, path: Path) -> bool:
+    """The adapters of now against the cache key `key`. When they are
+    different (a new GPU, a new driver), delete the cache: the next start
+    probes all candidates again. This process keeps its renderer (the
+    probe of this process showed that it draws). True when the cache stays."""
+    try:
+        now = _cache_key(_adapters())
+    except Exception:                                     # noqa: BLE001
+        return True
+    if now == key:
+        return True
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("key") == key:
+            path.unlink()
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _recheck_later(key: str, path: Path) -> None:
+    import threading
+    t = threading.Timer(RECHECK_DELAY, recheck_adapters, args=(key, path))
+    t.daemon = True
+    t.start()
 
 
 # "ok" of the probe; older versions wrote its translation ("ок").
@@ -391,18 +433,25 @@ def select_level(refresh: bool = False, log=None) -> Level:
     if _fv is None:
         _LEVEL = Level("vtk", note="foamview is not built")
         return _LEVEL
-    adapters = _adapters()
-    key = _cache_key(adapters)
     path = _cache_path()
     if not refresh:
+        # The cache without the adapter search: the same foamview, probe
+        # and platform are enough now. The caller probes the cached level
+        # in this process (_make_plotter), and a thread compares the
+        # adapters later (recheck_adapters).
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if data.get("key") == key and data.get("level") in LEVELS:
+            key = data.get("key")
+            if (isinstance(key, str) and data.get("level") in LEVELS
+                    and json.loads(key)[:3] == _base_key()):
                 _LEVEL = Level(data["level"], data.get("backend"), data.get("adapter"),
                                data.get("note", ""))
+                _recheck_later(key, path)
                 return _LEVEL
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError):
             pass
+    adapters = _adapters()
+    key = _cache_key(adapters)
     chosen = _probe_chain(adapters, key, path, say)
     _LEVEL = chosen
     return chosen
@@ -1562,6 +1611,12 @@ class Plotter:
         self._fx = (0.0, 0.0, 0.0)
         self._fx_ok = True
         self.on_effects = None
+        # The section plane (set_clip): (a, b, c, d) or None, and the names
+        # of the actors that it cuts.
+        self._clip = None
+        self._clip_keys: frozenset = frozenset()
+        # The anti-aliasing of a new renderer (set_samples).
+        self.samples = 4
         self._size_override = None
         self.interactor = GpuWidget(self, parent)
         self.app_window = self.interactor
@@ -1663,6 +1718,15 @@ class Plotter:
                 # a field: the shade must not change the brightness.
                 st = dict(st, lut=np.array([rgb], np.float32), clim=(-0.5, 0.5),
                           plain_light=True)
+        # Smooth shading (add_mesh(smooth_shading=True)) of a surface of one
+        # colour: the field path takes the normals of the points. A field of
+        # one value, the light of a plain surface.
+        if (fld is None and st.get("smooth") and a.kind == "surface"
+                and not st.get("depth_only") and a.mesh is not None
+                and hasattr(g, "set_scalar_triangles")):
+            fld = (np.zeros(a.mesh.n_points, np.float32), "point")
+            st = dict(st, lut=np.array([rgb], np.float32), clim=(-0.5, 0.5),
+                      plain_light=True)
         if a.kind == "surface":
             cells = fld is not None and fld[1] == "cell"
             tri = _triangles(a.mesh, cells=cells)
@@ -1676,7 +1740,13 @@ class Plotter:
                     v = fld[0] if cid is None else fld[0][cid]
                     normals = None
                     if not cells and lighting and st.get("smooth"):
-                        normals = _point_normals(pts, tris)
+                        # The normals of the mesh (split at sharp edges,
+                        # meshfix.check.display_mesh), else the mean of
+                        # the faces at each point.
+                        own = a.mesh.point_data.get("Normals")
+                        normals = (np.ascontiguousarray(own, np.float32)
+                                   if own is not None and len(own) == len(pts)
+                                   else _point_normals(pts, tris))
                     extra = dict(fx) if shade is None else dict(fx, shade=shade)
                     g.set_scalar_triangles(
                         a.name, pts, tris, np.ascontiguousarray(v, np.float32), st["lut"],
@@ -1725,6 +1795,13 @@ class Plotter:
                          offset=tuple(st.get("offset", (0.0, 0.0))), **extra)
         for p in a.parts:
             g.set_visible(p, a._visible)
+        if hasattr(g, "set_layer_clip") and a.kind != "text":
+            on = a.name in self._clip_keys
+            for p in a.parts:
+                try:
+                    g.set_layer_clip(p, on)
+                except ValueError:          # a part without a layer
+                    pass
 
     def _upload_bar(self, bar: "ScalarBar"):
         """Шкала: смуга з таблицею кольорів, позначки, заголовок."""
@@ -1790,6 +1867,56 @@ class Plotter:
         self._dirty()
         return self._fx_ok
 
+    def set_samples(self, n: int) -> None:
+        """The anti-aliasing: 1 (off), 2, 4 or 8 samples for each pixel. A
+        change makes the renderer again (the layers are uploaded again)."""
+        n = int(n) if int(n) in (1, 2, 4, 8) else 4
+        if n == self.samples:
+            return
+        self.samples = n
+        if self.gpu is not None and self.level.level != "cpu":
+            self.interactor.remake()
+
+    @property
+    def clip_ok(self) -> bool:
+        """The renderer can cut the layers with a plane (set_clip). False on
+        an old foamview.pyd and on the CPU renderer: then cut the mesh."""
+        g = self.gpu
+        if g is None:
+            kind = getattr(_fv, "CpuRenderer" if self.level.level == "cpu" else "Renderer", None)
+            return hasattr(kind, "set_clip")
+        return hasattr(g, "set_clip")
+
+    def set_clip(self, plane=None, keys=()) -> bool:
+        """The section plane: the actors `keys` show only the points p with
+        a*x + b*y + c*z <= d, where plane = (a, b, c, d); cut exactly at each
+        pixel. None: no section. A move of the plane uploads no layer, so it
+        is fast also on a big mesh. False: the renderer cannot (clip_ok)."""
+        if not self.clip_ok:
+            return False
+        self._clip = None if plane is None else tuple(float(x) for x in plane)
+        self._clip_keys = frozenset(keys) if plane is not None else frozenset()
+        self._apply_clip()
+        self._dirty()
+        return True
+
+    def _apply_clip(self):
+        g = self.gpu
+        if g is None or not hasattr(g, "set_clip"):
+            return
+        g.set_clip(self._clip)
+        for a in self.actors.values():
+            subs = a.children if a.kind == "group" else [a]
+            for sub in subs:
+                if sub.kind == "text":
+                    continue
+                on = a.name in self._clip_keys or sub.name in self._clip_keys
+                for p in sub.parts:
+                    try:
+                        g.set_layer_clip(p, on)
+                    except ValueError:
+                        pass
+
     @property
     def effects_ok(self) -> bool:
         """The last set_effects worked on the renderer of now."""
@@ -1809,6 +1936,8 @@ class Plotter:
 
     def upload_all(self):
         self._apply_effects()
+        if hasattr(self.gpu, "set_clip"):
+            self.gpu.set_clip(self._clip)
         for a in self.actors.values():
             if a.kind == "group":
                 for sub in a.children:

@@ -27,6 +27,8 @@ struct Globals {
     // x: ambient occlusion amount, y: cavity amount (0 = off), z: the reach
     // of the occlusion in world units, w: device pixels per logical pixel.
     fx: vec4<f32>,
+    // The section plane (shaders.wgsl); not used here.
+    clip: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;

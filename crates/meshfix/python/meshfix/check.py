@@ -27,7 +27,12 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pyvista as pv
-import vtk
+# Only the VTK modules that this file uses: «import vtk» loads each module
+# of VTK and added about 0.6 s to each start of the program.
+from vtkmodules import vtkCommonCore as _vcore
+from vtkmodules.vtkCommonDataModel import vtkImageData
+from vtkmodules.vtkFiltersCore import vtkPolyDataConnectivityFilter
+from vtkmodules.vtkImagingHybrid import vtkVoxelModeller
 
 from .i18n import tr
 
@@ -235,7 +240,7 @@ def _tri_faces(mesh: pv.PolyData) -> np.ndarray | None:
 
 
 def _count_regions(mesh: pv.PolyData) -> int:
-    conn = vtk.vtkPolyDataConnectivityFilter()
+    conn = vtkPolyDataConnectivityFilter()
     conn.SetInputData(mesh)
     conn.SetExtractionModeToAllRegions()
     conn.Update()
@@ -274,7 +279,7 @@ def _region_ids(mesh: pv.PolyData) -> tuple[int, np.ndarray]:
     probe = pv.PolyData(mesh.points, mesh.faces)
     probe.cell_data[_CELL_TAG] = np.arange(probe.n_cells, dtype=np.int64)
 
-    conn = vtk.vtkPolyDataConnectivityFilter()
+    conn = vtkPolyDataConnectivityFilter()
     conn.SetInputData(probe)
     conn.SetExtractionModeToAllRegions()
     conn.SetColorRegions(True)
@@ -398,7 +403,7 @@ def _hole_sizes(mesh: pv.PolyData, limit: int = 400) -> list[float]:
     if edges.n_cells == 0:
         return []
 
-    conn = vtk.vtkPolyDataConnectivityFilter()
+    conn = vtkPolyDataConnectivityFilter()
     conn.SetInputData(edges)
     conn.SetExtractionModeToAllRegions()
     conn.SetColorRegions(True)
@@ -504,7 +509,7 @@ def hole_report(mesh: pv.PolyData, limit: int = 12) -> list[tuple[float, tuple]]
     if edges.n_cells == 0:
         return []
 
-    conn = vtk.vtkPolyDataConnectivityFilter()
+    conn = vtkPolyDataConnectivityFilter()
     conn.SetInputData(edges)
     conn.SetExtractionModeToAllRegions()
     conn.SetColorRegions(True)
@@ -543,7 +548,7 @@ def problem_spots(mesh: pv.PolyData, diagnosis, limit: int = 10) -> list[dict]:
     if mask is not None:
         inverted = inverted_polydata(mesh, mask)
         if inverted is not None and inverted.n_cells:
-            conn = vtk.vtkPolyDataConnectivityFilter()
+            conn = vtkPolyDataConnectivityFilter()
             conn.SetInputData(inverted)
             conn.SetExtractionModeToAllRegions()
             conn.SetColorRegions(True)
@@ -816,12 +821,12 @@ def _voxel_grid(mesh: pv.PolyData, voxel: float,
 
 
 
-def _blank(origin, dims, voxel: float, fill: int = 0) -> vtk.vtkImageData:
-    img = vtk.vtkImageData()
+def _blank(origin, dims, voxel: float, fill: int = 0) -> vtkImageData:
+    img = vtkImageData()
     img.SetDimensions(*dims)
     img.SetSpacing(voxel, voxel, voxel)
     img.SetOrigin(*[float(v) for v in origin])
-    img.AllocateScalars(vtk.VTK_UNSIGNED_CHAR, 1)
+    img.AllocateScalars(_vcore.VTK_UNSIGNED_CHAR, 1)
     img.GetPointData().GetScalars().Fill(fill)
     return img
 
@@ -850,7 +855,7 @@ def _shell_voxels(mesh, origin, dims, voxel) -> np.ndarray:
     той самий масив). Тому ставимо рівно один воксель як частку габариту:
     силует кулі +0.33% і хреста −0.1% на будь-якому масштабі, 0.1–0.3 с.
     """
-    model = vtk.vtkVoxelModeller()
+    model = vtkVoxelModeller()
     model.SetInputData(mesh)
     model.SetSampleDimensions(*dims)
     model.SetModelBounds(

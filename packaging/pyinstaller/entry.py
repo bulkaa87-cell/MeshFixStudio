@@ -11,5 +11,10 @@ import sys
 os.environ.setdefault("QT_API", "pyside6")
 
 if __name__ == "__main__":
-    from meshfix_studio.window import main
-    main(sys.argv)
+    if sys.argv[1:2] == ["--foamview-probe"]:
+        # The probe child process needs only foamview.level, not the
+        # window and its imports (about 1 s for each probe).
+        from foamview import level
+        sys.exit(level.probe_main(sys.argv[2:]))
+    from meshfix_studio.splash import start
+    start(sys.argv)

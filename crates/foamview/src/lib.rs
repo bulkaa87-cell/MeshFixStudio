@@ -38,6 +38,8 @@ const LUT_N: usize = 256;
 // the NaN colour for |s| > 1e30. (A NaN test in the shader is not safe:
 // some compilers remove `s != s`.)
 const NAN_MARK: f32 = 3.0e38;
+// The section plane when it is off (Globals::clip): dot(0, p) > 1 is never true.
+const NO_CLIP: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 // Suffix of the layer that holds the shadow of a text layer.
 const SHADOW: &str = "\u{0}shadow";
 
@@ -54,6 +56,9 @@ struct Globals {
     proj: [[f32; 4]; 4],
     inv_proj: [[f32; 4]; 4],
     fx: [f32; 4],
+    // The section plane (set_clip): a pixel of a layer with clip (extra.z)
+    // is not drawn where dot(clip.xyz, point) > clip.w. Off: (0, 0, 0, 1).
+    clip: [f32; 4],
 }
 
 #[repr(C)]
@@ -67,7 +72,8 @@ struct LayerU {
     nan: [f32; 4],
     // x: 1 = the vertices have a shade (location 3): a factor of the colour
     // (ambient occlusion, cavity). y: 1 = the layer has the screen-space
-    // shade (set_effects, fx.wgsl).
+    // shade (set_effects, fx.wgsl). z: 1 = the section plane cuts the
+    // layer (set_layer_clip).
     extra: [f32; 4],
     lut: [[f32; 4]; LUT_N],
 }
@@ -331,7 +337,7 @@ fn gbuf_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
             depth_write_enabled: Some(true),
             depth_compare: Some(wgpu::CompareFunction::Less),
             stencil: Default::default(),
-            bias: Default::default(),
+            bias: SURFACE_PUSH,             // as the colour pass (pipeline_mask)
         }),
         multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
         fragment: Some(wgpu::FragmentState {
@@ -421,6 +427,8 @@ pub struct Renderer {
     // set_effects: ambient occlusion amount, cavity amount, reach. The
     // pipelines: None = not made yet, Err = this adapter cannot.
     fx: [f32; 3],
+    // The section plane (set_clip), see Globals::clip.
+    clip: [f32; 4],
     fx_pipes: Option<Result<FxPipes, String>>,
     fx_targets: Option<FxTargets>,
     atlas: Atlas,
@@ -484,6 +492,10 @@ fn pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu:
                   compare, bias, wgpu::ColorWrites::ALL)
 }
 
+/// The depth bias of the opaque surfaces (pipeline_mask).
+const SURFACE_PUSH: wgpu::DepthBiasState =
+    wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 };
+
 /// `pipeline` with a colour write mask (NONE: a depth-only pass).
 #[allow(clippy::too_many_arguments)]
 fn pipeline_mask(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
@@ -509,6 +521,13 @@ fn pipeline_mask(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
             stencil: Default::default(),
             bias: if bias {
                 wgpu::DepthBiasState { constant: -8, slope_scale: -2.0, clamp: 0.0 }
+            } else if depth_write && !blend && compare == wgpu::CompareFunction::Less {
+                // The opaque surfaces go a little back, more where they turn
+                // away from the eye (as the polygon offset of VTK). Without
+                // it, an edge line on a silhouette was half under the surface
+                // that is nearly parallel to the view: the edge looked like
+                // a dashed line.
+                SURFACE_PUSH
             } else {
                 Default::default()
             },
@@ -704,6 +723,7 @@ impl Renderer {
             bg_top: self.bg.0, bg_bottom: self.bg.1,
             proj: fx::cols(&p), inv_proj: fx::cols(&ip),
             fx: if fx_on { [self.fx[0], self.fx[1], self.fx[2], self.scale] } else { [0.0; 4] },
+            clip: self.clip,
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&gl));
         let tpx = self.triad_px();
@@ -713,6 +733,7 @@ impl Renderer {
                 viewport: [tpx as f32, tpx as f32, 0.0, srgb],
                 bg_top: self.bg.0, bg_bottom: self.bg.1,
                 proj: [[0.0; 4]; 4], inv_proj: [[0.0; 4]; 4], fx: [0.0; 4],
+                clip: NO_CLIP,
             };
             self.queue.write_buffer(&self.triad_buf, 0, bytemuck::bytes_of(&tg));
         }
@@ -1236,6 +1257,10 @@ impl Renderer {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("foamview"),
             required_limits: adapter.limits(),
+            // The sample counts of the adapter other than 1 and 4 (2, 8:
+            // Render Settings) need this feature.
+            required_features: adapter.features()
+                & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
             ..Default::default()
         })).map_err(|e| PyRuntimeError::new_err(format!("device: {e}")))?;
         let error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
@@ -1268,12 +1293,18 @@ impl Renderer {
             None => wgpu::TextureFormat::Rgba8Unorm,
         };
         let srgb = format.is_srgb();
-        // 1 and 4 are the only sample counts WebGPU guarantees (when the
-        // format says so); anything else asked for is treated as 4.
+        // The anti-aliasing: the largest count of 8, 4, 2 that is not more
+        // than the one asked for and that the colour and depth formats can
+        // do on this adapter; else 1 (off). (Render Settings in the view.)
         let flags = adapter.get_texture_format_features(format).flags;
         let dflags = adapter.get_texture_format_features(DEPTH).flags;
-        let samples = if samples > 1 && flags.sample_count_supported(4)
-            && dflags.sample_count_supported(4) { 4 } else { 1 };
+        let specific = device.features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let samples = [8u32, 4, 2].into_iter()
+            .find(|&n| n <= samples && (n == 4 || specific)
+                  && flags.sample_count_supported(n)
+                  && dflags.sample_count_supported(n))
+            .unwrap_or(1);
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("foamview"),
@@ -1388,7 +1419,7 @@ impl Renderer {
         };
         let zero = Globals { view_proj: [[0.0; 4]; 4], view: [[0.0; 4]; 4], viewport: [1.0; 4],
                              bg_top: [0.0; 4], bg_bottom: [0.0; 4], proj: [[0.0; 4]; 4],
-                             inv_proj: [[0.0; 4]; 4], fx: [0.0; 4] };
+                             inv_proj: [[0.0; 4]; 4], fx: [0.0; 4], clip: NO_CLIP };
         let mk_globals = |label| {
             let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label), contents: bytemuck::bytes_of(&zero),
@@ -1448,7 +1479,7 @@ impl Renderer {
             triad: Vec::new(),
             default_bind: None,
             module, layout, globals_layout, atlas_layout,
-            fx: [0.0; 3], fx_pipes: None, fx_targets: None,
+            fx: [0.0; 3], clip: NO_CLIP, fx_pipes: None, fx_targets: None,
             atlas: Atlas { tex: atlas_tex, bind: atlas_bind, view: atlas_view, sampler, x: 0, y: 0,
                            row_h: 0, glyphs: HashMap::new() },
             font, bg: ([0.23, 0.25, 0.29, 1.0], [0.13, 0.15, 0.17, 1.0]), counter: 0, info,
@@ -1527,6 +1558,33 @@ impl Renderer {
             self.fx_pipes = Some(self.make_fx_pipes());
         }
         Ok(matches!(self.fx_pipes, Some(Ok(_))))
+    }
+
+    /// The section plane: the layers with clip (set_layer_clip) show only
+    /// the points p with dot(normal, p) <= offset, cut exactly at each
+    /// pixel. None: no section. A move of the plane changes one uniform;
+    /// no layer is uploaded again.
+    #[pyo3(signature = (plane=None))]
+    fn set_clip(&mut self, plane: Option<(f32, f32, f32, f32)>) -> PyResult<()> {
+        self.check()?;
+        self.clip = match plane {
+            Some((a, b, c, d)) if [a, b, c, d].iter().all(|x| x.is_finite())
+                && (a != 0.0 || b != 0.0 || c != 0.0) => [a, b, c, d],
+            _ => NO_CLIP,
+        };
+        Ok(())
+    }
+
+    /// The section plane (set_clip) cuts the layer `name`, or not. Off for
+    /// a new layer; set it again after each upload of the layer.
+    fn set_layer_clip(&mut self, name: &str, on: bool) -> PyResult<()> {
+        self.check()?;
+        let Some(l) = self.layers.get_mut(name) else {
+            return Err(PyValueError::new_err(format!("no layer {name:?}")));
+        };
+        l.u.extra[2] = if on { 1.0 } else { 0.0 };
+        self.queue.write_buffer(&l.ubuf, 0, bytemuck::bytes_of(&*l.u));
+        Ok(())
     }
 
     /// Why this adapter cannot draw the screen-space shade, or None.
@@ -1959,9 +2017,12 @@ impl Renderer {
 /// makes a WGL context current, and VTK in the same process then crashes.
 #[pyfunction]
 #[pyo3(signature = (backends=None))]
-fn adapters(backends: Option<&str>) -> Vec<HashMap<String, String>> {
+fn adapters(py: Python<'_>, backends: Option<&str>) -> Vec<HashMap<String, String>> {
     let b = backends.map(wgpu::Backends::from_comma_list)
         .unwrap_or(wgpu::Backends::PRIMARY);
+    // Without the GIL: the search takes about 0.7 s, and foamview.level
+    // calls it in a thread after the start (the window must not stop).
+    py.detach(move || {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = b;
     let instance = wgpu::Instance::new(desc);
@@ -1977,6 +2038,7 @@ fn adapters(backends: Option<&str>) -> Vec<HashMap<String, String>> {
             ("device".to_string(), format!("{:#06x}", i.device)),
         ])
     }).collect()
+    })
 }
 
 #[pymodule]

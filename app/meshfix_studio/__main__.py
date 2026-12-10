@@ -7,8 +7,8 @@ os.environ.setdefault("QT_API", "pyside6")
 
 
 def main() -> None:
-    from meshfix_studio.window import main as run
-    run(sys.argv)
+    from meshfix_studio.splash import start
+    start(sys.argv)
 
 
 if __name__ == "__main__":

@@ -25,7 +25,12 @@ datas += [(os.path.join(APP, "meshfix_studio", "i18n"),
 
 hidden = ["meshfix._native", "foamview._native", "pyvistaqt",
           "vtkmodules.util.numpy_support",
-          "vtkmodules.qt.QVTKRenderWindowInteractor"]
+          "vtkmodules.qt.QVTKRenderWindowInteractor",
+          # meshfix.check and foamview import only these VTK modules (not
+          # the whole «vtk» package, for a faster start).
+          "vtkmodules.vtkCommonCore", "vtkmodules.vtkCommonDataModel",
+          "vtkmodules.vtkFiltersCore", "vtkmodules.vtkImagingHybrid",
+          "vtkmodules.vtkRenderingCore"]
 if sys.platform == "win32":
     # The Windows repair service (meshfix.winfix) imports these at run time.
     hidden += collect_submodules("winrt")

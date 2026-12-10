@@ -687,6 +687,11 @@ def part_split(win):
     lst.clearSelection()
     check("section: off at the start",
           not win.section_bar.isVisible() and win.section() is None)
+    gpu_cut = win._gpu_section()
+    pl = win.view.plotter
+    bodies = [b for _n, b in geo.split_bodies(win.state.mesh)]
+    base = (pl.screenshot(None, return_img=True)
+            if gpu_cut and hasattr(pl, "view_proj") else None)
     win.act_section.trigger()               # View > Section View (Ctrl+K)
     win.cmb_section.setCurrentIndex(0)
     win.sld_section.setValue(500)
@@ -698,9 +703,35 @@ def part_split(win):
           and abs(sec[1] - (lo + hi) / 2) < 1e-9, sec)
     shown = actor_mesh(win.view.actors["body"])
     cx = np.asarray(shown.cell_centers().points)[:, 0]
-    check("section: only the cells before the plane are shown",
-          12 < shown.n_cells < 36 and cx.max() <= sec[1] + 1e-9,
-          (shown.n_cells, cx.max()))
+    if gpu_cut:
+        # foamview on a GPU: the whole mesh stays uploaded, the plane cuts
+        # each pixel (a move of the slider uploads nothing).
+        check("section (GPU): the plane cuts the model layers",
+              pl._clip == win._section_plane(sec)
+              and {"body", "edges", "holes"} <= pl._clip_keys
+              and shown.n_cells == 36, (pl._clip, shown.n_cells))
+        if base is not None:
+            img = pl.screenshot(None, return_img=True)
+            m = np.asarray(pl.view_proj())
+            h, w = img.shape[:2]
+
+            def px(b):
+                c = np.r_[np.asarray(b.center), 1.0] @ m.T
+                return (int((0.5 - c[1] / c[3] * 0.5) * h),
+                        int((c[0] / c[3] * 0.5 + 0.5) * w))
+
+            def changed(b):
+                y, x = px(b)
+                return np.abs(img[y, x, :3].astype(int)
+                              - base[y, x, :3].astype(int)).max() > 30
+            check("section (GPU): the body before the plane is drawn, the "
+                  "body after it is not",
+                  not changed(bodies[0]) and changed(bodies[-1]),
+                  (px(bodies[0]), px(bodies[-1])))
+    else:
+        check("section: only the cells before the plane are shown",
+              12 < shown.n_cells < 36 and cx.max() <= sec[1] + 1e-9,
+              (shown.n_cells, cx.max()))
     cut = win.view.actors.get("section")
     check("section: the cut line lies on the plane",
           cut is not None and np.allclose(
@@ -710,10 +741,15 @@ def part_split(win):
           win.lbl_section.text().startswith("X = "), win.lbl_section.text())
     win.chk_section_flip.setChecked(True)
     pump(300)
-    cx = np.asarray(actor_mesh(win.view.actors["body"]).cell_centers()
-                    .points)[:, 0]
-    check("section, other side: only the cells after the plane",
-          cx.min() >= sec[1] - 1e-9, cx.min())
+    if gpu_cut:
+        check("section (GPU), other side: the plane turns",
+              pl._clip == win._section_plane(win.section())
+              and pl._clip[0] == -1.0, pl._clip)
+    else:
+        cx = np.asarray(actor_mesh(win.view.actors["body"]).cell_centers()
+                        .points)[:, 0]
+        check("section, other side: only the cells after the plane",
+              cx.min() >= sec[1] - 1e-9, cx.min())
     body2 = geo.split_bodies(win.state.mesh)[0][1]       # «first», hidden now
     c = np.asarray(body2.center)
     cam.SetFocalPoint(*c)
@@ -728,7 +764,8 @@ def part_split(win):
     check("section off: the whole model, no cut line",
           actor_mesh(win.view.actors["body"]).n_cells == 36
           and "section" not in win.view.actors
-          and not win.act_section.isChecked())
+          and not win.act_section.isChecked()
+          and (not gpu_cut or pl._clip is None))
     check("section off: the hidden body can be picked again",
           win.body_at(mid.x(), mid.y()) == 0)
 
@@ -960,6 +997,115 @@ def part_look(win):
               np.abs(img.astype(int) - plain.astype(int)).max() <= 2)
 
 
+def part_render(win):
+    """View > Render Settings…: anti-aliasing, smooth shading, edge width,
+    kept in the settings."""
+    print("2f. View > Render Settings")
+    from foamview import viewport as fvp
+    v = win.view
+    lm = win.look_menu
+    path = os.path.join(TMP, "cyl.stl")
+    pv.Cylinder(radius=10, height=20, resolution=24).triangulate().save(path)
+    win.open_file(path)
+    wait(win)
+    pump(200)
+    check("render: the command is in the View menu",
+          lm.act_render.text() != "" and lm.act_render in win.menuBar()
+          .actions()[2].menu().actions())
+    dlg = fvp.RenderDialog(v, win)
+    check("render: the dialog shows the values of now",
+          dlg.values() == {"samples": int(getattr(v.plotter, "samples", 4)),
+                           "smooth": v.smooth, "edge_width": v.edge_width},
+          dlg.values())
+    dlg.deleteLater()
+    win.set_style("shaded")
+    pump(100)
+    flat = (v.plotter.screenshot(None, return_img=True)
+            if hasattr(v.plotter, "view_proj") else None)
+    lm.apply_render(samples=8, smooth=True, edge_width=2.0)
+    pump(300)
+    body = v.actors["body"]
+    smooth_on = (body.style.get("smooth") if hasattr(body, "style")
+                 else body.prop.interpolation.name.lower() != "flat")
+    check("render: smooth shading on the body", v.smooth and bool(smooth_on))
+    if flat is not None and v.can_samples:          # foamview on a GPU
+        img = v.plotter.screenshot(None, return_img=True)
+        check("render: the smooth picture is not the flat one",
+              np.abs(img.astype(int) - flat.astype(int)).max() > 20)
+    if v.can_samples:
+        check("render: a new renderer with more samples",
+              v.plotter.samples == 8 and v.plotter.gpu.samples >= 4,
+              (v.plotter.samples, v.plotter.gpu.samples))
+    win.set_style("shaded_visible")
+    pump(200)
+    edges = v.actors.get("edges")
+    width = (edges.style.get("line_width") if edges is not None
+             else v.actors["body"].prop.line_width)     # VTK: of the body
+    check("render: the edge lines have the new width", float(width) == 2.0,
+          width)
+    check("render: kept in the settings",
+          int(win.store.value("render_samples")) == 8
+          and str(win.store.value("render_smooth")).lower() == "true"
+          and float(win.store.value("render_edge_width")) == 2.0)
+    lm.apply_render(samples=1, smooth=False, edge_width=1.0)
+    pump(300)
+    if v.can_samples:
+        check("render: anti-aliasing off", v.plotter.gpu.samples == 1,
+              v.plotter.gpu.samples)
+    lm.apply_render(samples=4, smooth=False, edge_width=1.0)
+    win.set_style("shaded")
+    pump(200)
+
+
+def part_shortcuts(win):
+    """Edit > Keyboard Shortcuts…: a new key, a key of another command
+    (it moves), the settings, a new window, Reset All."""
+    print("2e. Edit > Keyboard Shortcuts")
+    from meshfix_studio import shortcuts as sc
+    seq = QtGui.QKeySequence
+    mb = win.menuBar()
+    ids = {cid: act for cid, _p, act in sc.commands(mb)}
+    check("shortcuts: the commands have ids in English",
+          "&Edit/Repair" in ids and "&View/Section View" in ids
+          and "Help/Check for Updates" in ids, sorted(ids)[:8])
+    dlg = sc.ShortcutDialog(mb, win)
+    rows = [cid for cid, _p, _a in dlg._cmds]
+    dlg.table.selectRow(rows.index("&Edit/Repair"))
+    dlg.edit.setKeySequence(seq("Ctrl+Shift+R"))
+    check("shortcuts: a new key for Repair",
+          dlg.keys["&Edit/Repair"] == "Ctrl+Shift+R", dlg.keys["&Edit/Repair"])
+    dlg.table.selectRow(rows.index("&View/Section View"))
+    dlg.edit.setKeySequence(seq("Ctrl+E"))
+    check("shortcuts: a used key moves, the other command has none",
+          dlg.keys["&View/Section View"] == "Ctrl+E"
+          and dlg.keys["&File/Export…"] == "" and "Ctrl+E" in dlg.note.text(),
+          (dlg.keys["&File/Export…"], dlg.note.text()))
+    sc.save(mb, win.store, dlg.keys)
+    dlg.deleteLater()
+    check("shortcuts: set on the actions",
+          win.act_repair.shortcut() == seq("Ctrl+Shift+R")
+          and win.act_section.shortcut() == seq("Ctrl+E")
+          and win.act_export.shortcut().isEmpty())
+    win2 = new_window()
+    check("shortcuts: a new window uses the saved keys",
+          win2.act_repair.shortcut() == seq("Ctrl+Shift+R")
+          and win2.act_export.shortcut().isEmpty()
+          and win2.act_open.shortcut() == seq(seq.Open),
+          (win2.act_repair.shortcut().toString(), win2.act_export.shortcut().toString(), win2.act_open.shortcut().toString()))
+    win2.close()
+    pump(100)
+    dlg = sc.ShortcutDialog(mb, win)
+    dlg._reset_all()
+    sc.save(mb, win.store, dlg.keys)
+    dlg.deleteLater()
+    win.store.beginGroup(sc.GROUP)
+    left = win.store.allKeys()
+    win.store.endGroup()
+    check("shortcuts: Reset All gives the default keys, no settings left",
+          win.act_repair.shortcut() == seq("Ctrl+R")
+          and win.act_export.shortcut() == seq("Ctrl+E") and not left, left)
+
+
 def main():
     t0 = time.time()
     try:
@@ -969,6 +1115,8 @@ def main():
         part_split(win)
         part_step(win)
         part_look(win)
+        part_render(win)
+        part_shortcuts(win)
         win.close()
         pump(200)
         part_close()

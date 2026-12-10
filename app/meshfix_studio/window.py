@@ -64,15 +64,15 @@ from meshfix.i18n import tr
 from meshfix.qt import RepairWorker, end_process
 
 from . import __version__
+from . import shortcuts
 from . import update
 
-APP_NAME = "MeshFix Studio"
-SETTINGS_ORG = "MeshFix Studio"
-SETTINGS_APP = "ui"
-DEFAULT_LANGUAGE = "en"
-I18N_DIR = Path(__file__).resolve().with_name("i18n")
-ICON_DIR = Path(__file__).resolve().with_name("icons")
-APP_USER_MODEL_ID = "MeshFixStudio.MeshFixStudio"
+# The settings, the language and the icon: in splash.py, because the start
+# window needs them before this module is imported.
+from .splash import (APP_NAME, SETTINGS_ORG, SETTINGS_APP,  # noqa: E402,F401
+                     DEFAULT_LANGUAGE, I18N_DIR, ICON_DIR, APP_USER_MODEL_ID,
+                     app_icon, make_app, open_settings, own_taskbar_button,
+                     start_language)
 # The file types that the window opens: the reader table of meshfix.check.
 SUFFIXES = tuple(geo.READERS)
 SOURCE_URL = "https://github.com/bulkaa87-cell/MeshFixStudio"
@@ -83,39 +83,82 @@ CLOSE_GRACE_MS = 1500   # wait for a running repair at the end, then exit
 UNITS = (("mm", "mm", 0.001), ("cm", "cm", 0.01), ("m", "m", 1.0),
          ("in", "in", 0.0254), ("km", "km", 1000.0))
 
-def app_icon() -> QtGui.QIcon:
-    """The logo in each size of meshfix_studio/icons/ (packaging/icons/
-    make_icons.py writes them). An empty icon when the files are missing."""
-    icon = QtGui.QIcon()
-    for path in sorted(ICON_DIR.glob("meshfix-studio-*.png")):
-        icon.addFile(str(path))
-    return icon
+_CUT_CACHE: dict = {}
 
 
-def own_taskbar_button() -> None:
-    """Windows, a start with python(w).exe: without an own app id, the
-    taskbar shows the button of Python with the icon of Python. The frozen
-    program has the icon in its exe, and the shortcuts of the installer have
-    no app id: there an id would make a second taskbar button."""
-    if sys.platform != "win32" or getattr(sys, "frozen", False):
-        return
-    try:
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-            APP_USER_MODEL_ID)
-    except (AttributeError, OSError):
-        pass
+def _triangles(mesh):
+    """(points, triangles) of a triangle mesh as numpy arrays, kept for the
+    last mesh: a move of the section plane needs them again."""
+    key = id(mesh)
+    hit = _CUT_CACHE.get("tri")
+    if hit is not None and hit[0] == key and hit[1] is mesh:
+        return hit[2], hit[3]
+    pts = np.asarray(mesh.points, dtype=np.float64)
+    faces = np.asarray(mesh.faces)
+    tri = (faces.reshape(-1, 4)[:, 1:] if len(faces) % 4 == 0
+           and (len(faces) == 0 or np.all(faces[::4] == 3)) else None)
+    _CUT_CACHE.clear()                     # the spans of the old mesh too
+    _CUT_CACHE["tri"] = (key, mesh, pts, tri)
+    return pts, tri
 
 
-def open_settings() -> QtCore.QSettings:
-    """The settings of the program. MESHFIX_SETTINGS_DIR (the tests, a
-    portable copy) puts them in an INI file in that folder; else the
-    usual place of the system (the registry on Windows)."""
-    folder = os.environ.get("MESHFIX_SETTINGS_DIR")
-    if folder:
-        return QtCore.QSettings(os.path.join(folder, "meshfix-studio.ini"),
-                                QtCore.QSettings.IniFormat)
-    return QtCore.QSettings(SETTINGS_ORG, SETTINGS_APP)
+def plane_cut(mesh, axis: int, pos: float):
+    """The line where the plane «coordinate `axis` = pos» cuts a triangle
+    mesh: a PolyData of segments, or None. With numpy on the triangles
+    (kept for the mesh), so a move of the plane is fast also on a big mesh;
+    a mesh that is not all triangles goes to VTK (slice)."""
+    pts, tri = _triangles(mesh)
+    if tri is None:
+        normal = [0.0, 0.0, 0.0]
+        normal[axis] = 1.0
+        origin = list(mesh.center)
+        origin[axis] = pos
+        try:
+            return mesh.slice(normal=normal, origin=origin)
+        except Exception:                                   # noqa: BLE001
+            return None
+    if not len(tri):
+        return None
+    # The range of each triangle along the axis, kept for the mesh: then
+    # a move of the plane only compares two arrays.
+    span = _CUT_CACHE.get(("span", axis))
+    if span is None or span[0] is not mesh:
+        x = pts[:, axis][tri]
+        span = (mesh, x.min(axis=1), x.max(axis=1))
+        _CUT_CACHE[("span", axis)] = span
+    hit = (span[1] <= pos) & (span[2] > pos)
+    if not hit.any():
+        return None
+    t = tri[hit]
+    dt = pts[:, axis][t] - pos
+    above = dt > 0
+    # The lone vertex: on its own side of the plane (the other two share a
+    # side); the two edges from it cross the plane.
+    lone_above = above.sum(axis=1) == 1
+    lone = np.where(lone_above, np.argmax(above, axis=1),
+                    np.argmin(above, axis=1))
+    rows = np.arange(len(t))
+    i0 = lone
+    i1 = (lone + 1) % 3
+    i2 = (lone + 2) % 3
+
+    def cross_point(a, b):
+        pa, pb = pts[t[rows, a]], pts[t[rows, b]]
+        da, db = dt[rows, a], dt[rows, b]
+        w = da / np.where(da - db == 0, 1.0, da - db)
+        return pa + (pb - pa) * w[:, None]
+
+    p1 = cross_point(i0, i1)
+    p2 = cross_point(i0, i2)
+    seg = np.empty((2 * len(t), 3))
+    seg[0::2] = p1
+    seg[1::2] = p2
+    seg[:, axis] = pos
+    n = len(t)
+    lines = np.column_stack([np.full(n, 2), np.arange(0, 2 * n, 2),
+                             np.arange(1, 2 * n, 2)]).ravel()
+    import pyvista as pv
+    return pv.PolyData(seg, lines=lines)
 
 
 def _num(n) -> str:
@@ -169,6 +212,9 @@ def body_color(i: int, n: int) -> str:
 
 
 COL_SECTION = "#33d1ff"      # the cut line of the section view
+# The layers of the 3D view that the section plane cuts on the GPU.
+SECTION_LAYERS = ("body", "edges", "hidden", "selected",
+                  "holes", "flip", "nm", "degen")
 
 
 def pick_ray(cam, w: float, h: float, x: float, y: float):
@@ -431,6 +477,10 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         self.act_update = update.add_menu_action(
             self.menu_help, self.update_badge, before=self.act_about)
         self.menu_help.insertSeparator(self.act_about)
+        # Its text changes («Update to X…»): a fixed id for its shortcut.
+        self.act_update.setObjectName("Help/Check for Updates")
+        # The keys that the person set (Edit > Keyboard Shortcuts…).
+        shortcuts.apply(self.menuBar(), self.store)
 
     def _build_info(self) -> QtWidgets.QWidget:
         box = QtWidgets.QWidget()
@@ -568,12 +618,18 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         on = self.export_selection()
         disp = st.display
         if not on and n:
+            self._cut_src = None
             v.show_body(None)
             v._drop("section")
             return
         if len(on) < n and geo.BODY in disp.cell_data:
             ids = np.asarray(disp.cell_data[geo.BODY])
             disp = disp.remove_cells(np.nonzero(~np.isin(ids, on))[0])
+        self._cut_src = disp
+        if self._gpu_section():
+            # The plane follows the bounds of the mesh of now.
+            v.plotter.set_clip(self._section_plane(self.section()),
+                               SECTION_LAYERS)
         v.show_body(self._clip(disp), reset=reset)
         self._show_cut(disp)
 
@@ -628,7 +684,7 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         # A slider drag gives many values: draw after a short pause.
         self._section_timer = QtCore.QTimer(self)
         self._section_timer.setSingleShot(True)
-        self._section_timer.setInterval(60)
+        self._section_timer.setInterval(15)
         self._section_timer.timeout.connect(self._section_changed)
         self.cmb_section.currentIndexChanged.connect(
             lambda _i: self._section_timer.start())
@@ -651,6 +707,9 @@ class MeshFixWindow(QtWidgets.QMainWindow):
     def set_section(self, on: bool) -> None:
         """Turn the section view on or off (View > Section View, Ctrl+K)."""
         on = bool(on)
+        # A slider drag: on the GPU a move costs almost nothing, so draw
+        # nearly at once; else wait for a pause in the drag.
+        self._section_timer.setInterval(15 if self._gpu_section() else 60)
         self.section_bar.setVisible(on)
         if hasattr(self, "act_section") and self.act_section.isChecked() != on:
             self.act_section.blockSignals(True)
@@ -668,6 +727,20 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         pos = lo + (hi - lo) * self.sld_section.value() / 1000.0
         return axis, pos, self.chk_section_flip.isChecked()
 
+    def _gpu_section(self) -> bool:
+        """The renderer of the 3D view cuts the layers with the plane
+        (foamview on a GPU): a move of the plane uploads nothing."""
+        return bool(getattr(self.view.plotter, "clip_ok", False))
+
+    def _section_plane(self, sec):
+        """(a, b, c, d) of the shown side a*x + b*y + c*z <= d, or None."""
+        if sec is None:
+            return None
+        axis, pos, flip = sec
+        n = [0.0, 0.0, 0.0]
+        n[axis] = -1.0 if flip else 1.0
+        return (*n, -pos if flip else pos)
+
     def _section_range(self, axis: int):
         b = self.state.display.bounds
         return float(b[2 * axis]), float(b[2 * axis + 1])
@@ -682,6 +755,8 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         sec = self.section()
         if sec is None or mesh is None or not mesh.n_cells:
             return mesh
+        if self._gpu_section():
+            return mesh                     # the GPU cuts each pixel
         axis, pos, flip = sec
         if not (hasattr(mesh, "is_all_triangles") and mesh.n_faces_strict
                 and mesh.is_all_triangles):
@@ -722,10 +797,20 @@ class MeshFixWindow(QtWidgets.QMainWindow):
                 f"{'XYZ'[sec[0]]} = {_real(sec[1] / self.factor)} "
                 f"{self.units_text()}")
         self._pick_cache = None
-        if self.state is not None:
-            self._show_bodies()
-            self._show_problems()
-            self._selection_changed()
+        if self.state is None:
+            return
+        if self._gpu_section():
+            # Only the plane and the cut line change: no layer is drawn
+            # again (about 1 s on 2 million triangles before).
+            self.view.plotter.set_clip(self._section_plane(sec),
+                                       SECTION_LAYERS)
+            src = getattr(self, "_cut_src", None)
+            self._show_cut(self.state.display if src is None else src)
+            self.view.plotter.render()
+            return
+        self._show_bodies()
+        self._show_problems()
+        self._selection_changed()
 
     def _show_cut(self, disp) -> None:
         """The line where the plane cuts the shown bodies."""
@@ -735,14 +820,7 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         if sec is None or disp is None or not disp.n_cells:
             return
         axis, pos, _flip = sec
-        normal = [0.0, 0.0, 0.0]
-        normal[axis] = 1.0
-        origin = list(disp.center)
-        origin[axis] = pos
-        try:
-            cut = disp.slice(normal=normal, origin=origin)
-        except Exception:                                   # noqa: BLE001
-            return
+        cut = plane_cut(disp, axis, pos)
         if cut is not None and cut.n_cells:
             v.actors["section"] = v.plotter.add_mesh(
                 cut, color=COL_SECTION, line_width=3, name="section",
@@ -927,6 +1005,10 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         self.act_undo = m.addAction("Undo", self.undo)
         self.act_undo.setShortcut(QtGui.QKeySequence.Undo)
         self.act_reset = m.addAction("Reset", self.reset)
+        m.addSeparator()
+        self.act_shortcuts = m.addAction("Keyboard Shortcuts…",
+                                         self.edit_shortcuts)
+        self.act_shortcuts.setToolTip("Set the keys of the menu commands")
 
         m = mb.addMenu("&View")
         m.addAction("Fit Model", self.view.fit_body).setShortcut(
@@ -1808,6 +1890,12 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         self._show_level()
         self._refresh_info()
 
+    def edit_shortcuts(self):
+        """Edit > «Keyboard Shortcuts…»: the key of each menu command."""
+        dlg = shortcuts.ShortcutDialog(self.menuBar(), self)
+        if dlg.exec() == QtWidgets.QDialog.Accepted:
+            shortcuts.save(self.menuBar(), self.store, dlg.keys)
+
     def about(self):
         QtWidgets.QMessageBox.about(
             self, "About MeshFix Studio",
@@ -1875,16 +1963,6 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         super().closeEvent(event)
 
 
-def start_language(store: QtCore.QSettings | None = None) -> str:
-    """FS_LANG, else the setting of this program, else English."""
-    store = store or open_settings()
-    fs_i18n.add_catalogue_dir(I18N_DIR)
-    lang = fs_i18n.env_language() or str(store.value("language", "") or "")
-    lang = lang if lang in fs_i18n.LANGUAGES else DEFAULT_LANGUAGE
-    fs_i18n.set_language(lang)
-    return lang
-
-
 def run(app, win, grace_ms: int = CLOSE_GRACE_MS) -> None:
     """The event loop, then the end of the process without a qFatal: a
     repair that still runs is not waited for longer than grace_ms."""
@@ -1931,7 +2009,10 @@ def smoke_test(win, app, src: str, out: str) -> int:
     return 0 if res["ok"] else 1
 
 
-def main(argv=None):
+def main(argv=None, app=None, splash=None):
+    """The program. `app` and `splash` come from splash.start (the start
+    window is shown before this module is imported); without them, main
+    makes the QApplication itself."""
     argv = list(sys.argv if argv is None else argv)
     from foamview import level
     if argv[1:2] == ["--foamview-probe"]:
@@ -1939,15 +2020,17 @@ def main(argv=None):
         # In the frozen program, sys.executable is this program.
         sys.exit(level.probe_main(argv[2:]))
     level.configure(app_name=APP_NAME)
-    own_taskbar_button()
-    QtCore.QCoreApplication.setAttribute(QtCore.Qt.AA_ShareOpenGLContexts)
-    app = QtWidgets.QApplication(argv)
-    app.setStyle("Fusion")
-    app.setApplicationName(APP_NAME)
-    app.setWindowIcon(app_icon())
-    start_language()
+    if app is None:
+        app = make_app(argv)
+        start_language()
+    if splash is not None:
+        splash.step(tr("Starting the 3D view…"), 55)
     win = MeshFixWindow()
+    if splash is not None:
+        splash.step(tr("Starting the 3D view…"), 90)
     win.show()
+    if splash is not None:
+        splash.close()
     if argv[1:2] == ["--smoke-test"] and len(argv) >= 4:
         rc = smoke_test(win, app, argv[2], argv[3])
         win.close()
