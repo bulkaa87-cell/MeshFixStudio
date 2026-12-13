@@ -949,10 +949,18 @@ def export_filters(n_bodies: int = 1) -> list:
     return out
 
 
-def open_filter() -> str:
-    """The filter text of an open dialog: all readable mesh files."""
+def open_filter(archives: bool = False) -> str:
+    """The filter text of an open dialog: all readable mesh files. With
+    `archives`, also the ZIP archives (meshfix.archive), in the first
+    filter and in a filter of their own."""
+    from . import archive
+    extra = archive.SUFFIXES if archives else ()
     text = tr("Meshes ({patterns});;All files (*)",
-              patterns=" ".join("*" + s for s in READERS))
+              patterns=" ".join("*" + s for s in (*READERS, *extra)))
+    if extra:
+        first, rest = text.split(";;", 1)
+        text = first + ";;" + tr("ZIP archives ({patterns})", patterns=" ".join(
+            "*" + s for s in extra)) + ";;" + rest
     if CAD_READERS:
         # A second filter with the CAD files only, after the first one.
         first, rest = text.split(";;", 1)

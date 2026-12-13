@@ -54,6 +54,7 @@
  "Volume rebuild": "Обʼємна перебудова",
  "Windows": "Windows",
  "Wrap the whole assembly in one shell (alpha wrap in Rust, in the program itself) and shrink it onto the surface. The shell is closed, edges stay edges. Cost: narrow cavities (the gap between a nacelle and the skin) are filled, all models become one body": "Обгорнути всю збірку однією оболонкою (alpha wrap на Rust, у самій програмі) і стиснути її на поверхню. Оболонка замкнена, кромки лишаються кромками. Ціна: вузькі порожнини (щілина між гондолою й обшивкою) заповнюються, усі моделі стають одним тілом",
+ "ZIP archives ({patterns})": "Архіви ZIP ({patterns})",
  "alpha wrap": "alpha wrap",
  "alpha wrap, triangles": "обгортка alpha wrap, трикутників",
  "bodies as objects": "тіла окремими обʼєктами",
@@ -109,7 +110,9 @@
  "{format} keeps the unit: the file is in {unit}.": "{format} зберігає одиниці: файл у {unit}.",
  "{label} failed: {exc}.": "{label} відмовив: {exc}.",
  "{label}: {n_tri} triangles{v}": "{label}: {n_tri} трикутників{v}",
+ "{name} is not a ZIP archive ({why}).": "{name} — не архів ZIP ({why}).",
  "{name} is not an OFF file.": "{name} — не файл OFF.",
+ "{name} unpacks to {size} GiB. This is too large to open.": "{name} після розпакування займає {size} ГіБ. Це завелико, щоб відкрити.",
  "{n} bodies are {n} objects in the file.": "{n} тіл — це {n} окремих обʼєктів у файлі.",
  "{step}: {count} ({sec:.2f} s)": "{step}: {count} ({sec:.2f} с)"
 }

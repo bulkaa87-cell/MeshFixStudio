@@ -822,6 +822,74 @@ def part_release_notes():
           and f"## What is new in {core_version}" in body, body[:300])
 
 
+def part_archive(tmp):
+    """meshfix.archive: the mesh files of a ZIP archive in different
+    formats, other files skipped, safe names, glTF with its .bin file."""
+    import zipfile
+    from meshfix import archive
+    print("10. ZIP archives")
+    src = os.path.join(tmp, "zip_src")
+    os.makedirs(src, exist_ok=True)
+    cube = pv.Cube(x_length=10, y_length=10, z_length=10).triangulate()
+    ball = pv.Sphere(radius=5).triangulate()
+    files = {"box.stl": ("stl", cube), "parts/ball.obj": ("obj", ball),
+             "parts/plate.ply": ("ply", cube),
+             "left/wing.stl": ("stl", cube), "right/wing.stl": ("stl", ball),
+             "model/thing.gltf": ("gltf", cube)}
+    zpath = os.path.join(tmp, "mixed.zip")
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, (key, mesh) in files.items():
+            folder = os.path.join(src, os.path.dirname(name))
+            os.makedirs(folder, exist_ok=True)
+            out = os.path.join(src, name)
+            geo.write_mesh(mesh, out, key)
+            z.write(out, name)
+            for extra in os.listdir(folder):     # the .bin of the glTF
+                full = os.path.join(folder, extra)
+                arc = os.path.dirname(name) + "/" + extra
+                if (extra != os.path.basename(name) and arc not in z.namelist()
+                        and not extra.endswith(tuple(geo.READERS))):
+                    z.write(full, arc)
+        z.writestr("readme.txt", "text")
+        z.writestr("photo.png", b"\x89PNG")
+        z.writestr("__MACOSX/._box.stl", b"junk")
+        z.writestr("inner.zip", b"PK")
+        z.writestr("../evil.stl", b"solid x\nendsolid x\n")
+    out_dir = os.path.join(tmp, "zip_out")
+    seen = []
+    found, skipped = archive.unpack(zpath, out_dir, geo.READERS,
+                                    lambda n, i, k: seen.append((n, i, k)))
+    names = [n for n, _p in found]
+    check("zip: each mesh file, sorted, two «wing» with their folders",
+          sorted(names) == ["ball", "box", "left/wing", "plate",
+                            "right/wing", "thing"], names)
+    check("zip: other files skipped, system files not listed",
+          sorted(skipped) == ["../evil.stl", "inner.zip", "photo.png",
+                              "readme.txt"], skipped)
+    check("zip: no file outside the folder",
+          not os.path.exists(os.path.join(tmp, "evil.stl")))
+    check("zip: progress for each mesh file", len(seen) == len(found), seen)
+    ok = []
+    for name, path in found:
+        try:
+            m = geo.load_surface(str(path))
+            ok.append(m.n_cells > 0)
+        except Exception as e:                            # noqa: BLE001
+            ok.append(repr(e))
+    check("zip: each file reads (STL, OBJ, PLY, glTF + .bin)",
+          all(v is True for v in ok), list(zip(names, ok)))
+    try:
+        archive.unpack(os.path.join(tmp, "zip_src", "box.stl"),
+                       os.path.join(tmp, "zip_bad"), geo.READERS)
+        check("zip: a file that is not a ZIP gives an error", False)
+    except ValueError as e:
+        check("zip: a file that is not a ZIP gives an error",
+              "box.stl" in str(e), str(e))
+    check("zip: the open filter has *.zip only when asked",
+          "*.zip" in geo.open_filter(archives=True)
+          and "*.zip" not in geo.open_filter())
+
+
 def main():
     try:
         part_native()
@@ -834,6 +902,7 @@ def main():
         part_split()
         part_formats()
         part_step()
+        part_archive(__import__("tempfile").mkdtemp(prefix="meshfix_zip_"))
         if "--big" in sys.argv:
             part_big(sys.argv[sys.argv.index("--big") + 1])
     except Exception:                                     # noqa: BLE001

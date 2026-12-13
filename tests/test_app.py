@@ -1107,6 +1107,54 @@ def part_shortcuts(win):
           and win.act_export.shortcut() == seq("Ctrl+E") and not left, left)
 
 
+def part_zip(win):
+    """A ZIP archive: all its mesh files open as bodies, also in different
+    formats; other files are skipped; a broken mesh file in the archive
+    does not stop the others."""
+    import zipfile
+    print("2g. ZIP archives")
+    src = os.path.join(TMP, "zip_src")
+    os.makedirs(src, exist_ok=True)
+    pv.Cube(x_length=20, y_length=20, z_length=20).triangulate().save(
+        os.path.join(src, "block.stl"))
+    geo.write_mesh(pv.Sphere(radius=8).triangulate(),
+                   os.path.join(src, "ball.obj"), "obj")
+    zpath = os.path.join(TMP, "parts.zip")
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        z.write(os.path.join(src, "block.stl"), "block.stl")
+        z.write(os.path.join(src, "ball.obj"), "sub/ball.obj")
+        z.writestr("broken.ply", b"ply\nformat nonsense\n")
+        z.writestr("notes.txt", "text")
+        z.writestr("__MACOSX/._block.stl", b"junk")
+    check("zip: the window takes a dropped .zip", ".zip" in mfa.SUFFIXES)
+    _asked.clear()
+    log0 = win.log.toPlainText()
+    check("zip: open starts", win.open_file(zpath))
+    wait(win)
+    note = win.log.toPlainText()[len(log0):]
+    names = geo.body_names(win.state.mesh) if win.state else []
+    check("zip: two bodies from STL and OBJ, no dialog",
+          sorted(names) == ["ball", "block"] and not _asked,
+          (names, _asked))
+    check("zip: the title has the archive name",
+          "parts.zip" in win.windowTitle(), win.windowTitle())
+    check("zip: the note tells the skipped and the broken file",
+          "notes.txt" in note and "broken" in note and "2" in note, note)
+    # An archive without a mesh file: an error, the model stays.
+    empty = os.path.join(TMP, "empty.zip")
+    with zipfile.ZipFile(empty, "w") as z:
+        z.writestr("readme.txt", "no mesh")
+    _asked.clear()
+    win.open_file(empty)
+    wait(win)
+    check("zip: no mesh file gives an error, the model stays",
+          _asked and _asked[0][0] == "critical"
+          and "empty.zip" in _asked[0][1]
+          and sorted(geo.body_names(win.state.mesh)) == ["ball", "block"],
+          _asked)
+    _asked.clear()
+
+
 def main():
     t0 = time.time()
     try:
@@ -1118,6 +1166,7 @@ def main():
         part_look(win)
         part_render(win)
         part_shortcuts(win)
+        part_zip(win)
         win.close()
         pump(200)
         part_close()

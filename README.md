@@ -52,6 +52,13 @@ opens STEP files of CAD programs and converts them to these mesh formats.
   file (a file with objects gives a body for each object). A file without
   a unit gets the units of the first file. Each body has a colour of its
   own in the 3D view.
+- ZIP archives: open (or drop, or add) a .zip file. The program opens all
+  the mesh files in the archive, also in folders and in different formats
+  (an STL, an OBJ and a STEP file in one archive): each file becomes a body
+  with the name of the file. The program skips the other files (pictures,
+  texts, a ZIP in the ZIP), and the log shows their names. When a mesh file
+  in the archive does not read, the other files open, and the log shows
+  the file and the error.
 - Bodies to export: a section under the log (closed at the start) lists
   the bodies with the colour of the 3D view and a check box (on by
   default). A body without a check is not in the 3D view, and the export

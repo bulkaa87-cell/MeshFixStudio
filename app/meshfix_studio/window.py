@@ -44,6 +44,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,7 +60,7 @@ from meshfix import check as geo
 from meshfix import i18n as fs_i18n
 from meshfix import methods as fs_repair
 from meshfix import repair as fs_meshfix
-from meshfix import cad
+from meshfix import archive, cad
 from meshfix.i18n import tr
 from meshfix.qt import RepairWorker, end_process
 
@@ -74,7 +75,7 @@ from .splash import (APP_NAME, SETTINGS_ORG, SETTINGS_APP,  # noqa: E402,F401
                      app_icon, make_app, open_settings, own_taskbar_button,
                      start_language)
 # The file types that the window opens: the reader table of meshfix.check.
-SUFFIXES = tuple(geo.READERS)
+SUFFIXES = tuple(geo.READERS) + archive.SUFFIXES   # + ZIP archives
 SOURCE_URL = "https://github.com/bulkaa87-cell/MeshFixStudio"
 HISTORY = 10            # undo steps that the program keeps
 CLOSE_GRACE_MS = 1500   # wait for a running repair at the end, then exit
@@ -293,6 +294,31 @@ class MeshViewport(vp.Viewport):
         return {"color": vp.COL_BODY}
 
 
+def _expand_archives(paths, folder, say) -> tuple[list, list]:
+    """The files to read: [(body name, path, archive name or None)], and
+    the names of the skipped files in the archives. A ZIP archive gives
+    each mesh file in it (all the formats that the program reads); the
+    other files of the archive are skipped."""
+    files, skipped = [], []
+    for k, path in enumerate(paths):
+        if not archive.is_archive(path):
+            files.append((path.stem, path, None))
+            continue
+        say(tr("Unpacking {name}…", name=path.name))
+
+        def progress(name, i, n, _zip=path.name):
+            say(tr("Unpacking {name}: {file}", name=_zip, file=name),
+                i / max(n, 1))
+        found, skip = archive.unpack(path, Path(folder) / f"{k:03d}",
+                                     geo.READERS, progress)
+        if not found:
+            raise ValueError(tr("{name} has no mesh file that the program "
+                                "can open.", name=path.name))
+        files += [(body, p, path.name) for body, p in found]
+        skipped += [f"{path.name}/{s}" for s in skip]
+    return files, skipped
+
+
 class MeshFixWindow(QtWidgets.QMainWindow):
     def __init__(self):
         fs_i18n.install()
@@ -348,7 +374,8 @@ class MeshFixWindow(QtWidgets.QMainWindow):
                                  ".stp) from a CAD program. You can also "
                                  "drop a file on the window. Several files "
                                  "become one model with a body for each "
-                                 "file.")
+                                 "file. A ZIP archive opens all the mesh "
+                                 "files in it, also in different formats.")
         self.btn_open.clicked.connect(self.open_dialog)
         bar.addWidget(self.btn_open)
         bar.addSeparator()
@@ -1258,7 +1285,7 @@ class MeshFixWindow(QtWidgets.QMainWindow):
     def _pick_files(self, title: str) -> list:
         start = self.store.value("folder", str(Path.home()))
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, title, start, geo.open_filter())
+            self, title, start, geo.open_filter(archives=True))
         return paths
 
     def open_dialog(self):
@@ -1306,14 +1333,31 @@ class MeshFixWindow(QtWidgets.QMainWindow):
         stem = self.path.stem if self.path else ""
 
         def job(_meshes, say):
+            # A ZIP archive: its files go to a temporary folder, which the
+            # job removes at the end (the meshes are then in memory).
+            with tempfile.TemporaryDirectory(prefix="meshfix-zip-") as tmp:
+                files, skipped = _expand_archives(paths, tmp, say)
+                return read(files, skipped, say)
+
+        def read(files, skipped, say):
             items, factor, note, given = [], base_factor, "", False
-            for path in paths:
+            failed, first_error = [], None
+            for body, path, archive_name in files:
                 say(tr("Reading {name}…", name=path.name))
 
                 def progress(text, frac=None):
                     # -1: no percent (the busy bar), else 0..1.
                     say(text, -1.0 if frac is None else frac)
-                raw = geo.load_surface(str(path), progress=progress)
+                try:
+                    raw = geo.load_surface(str(path), progress=progress)
+                except Exception as e:  # noqa: BLE001
+                    if archive_name is None:
+                        raise          # a file that the user chose
+                    # A file in an archive that does not read: the other
+                    # files open, the note tells which file failed.
+                    failed.append(f"{body} ({e})")
+                    first_error = first_error or e
+                    continue
                 say(text=tr("Reading {name}…", name=path.name),
                     fraction=-1.0)
                 f, why = geo.guess_scale(raw)
@@ -1322,20 +1366,24 @@ class MeshFixWindow(QtWidgets.QMainWindow):
                     factor, note, given = f, why, has_unit
                 elif not has_unit:
                     f = factor
-                items.append((path.stem, geo.apply_scale(raw, f)))
+                items.append((body, geo.apply_scale(raw, f)))
+            if not items:
+                raise first_error or ValueError(tr("No mesh to open."))
             if base is not None:
                 items.insert(0, (stem, base))
             mesh = (items[0][1] if len(items) == 1
                     else geo.combine(items))
             say(tr("Checking {name}…", name=paths[-1].name))
-            return paths, factor, (note, given), _state_of(mesh), add
+            return (paths, factor, (note, given), _state_of(mesh), add,
+                    (len(files) - len(failed), skipped, failed))
         name = (paths[0].name if len(paths) == 1
                 else tr("{n} files", n=len(paths)))
         return self._start("load", job, tr("Reading {name}…", name=name))
 
     def _loaded(self, result):
-        paths, factor, (note, given), state, add = result
+        paths, factor, (note, given), state, add, zipped = result
         names = ", ".join(p.name for p in paths)
+        self._zip_notes(paths, zipped)
         if add:
             self._push(self.state)
             self.state = state
@@ -1368,6 +1416,21 @@ class MeshFixWindow(QtWidgets.QMainWindow):
                           b=_num(geo.body_count(state.mesh))))
         self._say(tr("Opened {name}", name=names))
         self._sync()
+
+    def _zip_notes(self, paths, zipped):
+        """Notes about the ZIP archives: the files that opened, the files
+        that the program skipped, the files that did not read."""
+        n_read, skipped, failed = zipped
+        if not any(archive.is_archive(p) for p in paths):
+            return
+        self._note(tr("ZIP: {n} mesh files opened", n=n_read))
+        if skipped:
+            shown = ", ".join(skipped[:8]) + (" …" if len(skipped) > 8
+                                               else "")
+            self._note(tr("ZIP: {n} other files skipped: {names}",
+                          n=len(skipped), names=shown))
+        for text in failed:
+            self._note(tr("ZIP: not read: {file}", file=text))
 
     def _select_units(self, factor: float):
         for i, (_key, _text, f) in enumerate(UNITS):
