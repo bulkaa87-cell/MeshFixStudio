@@ -3,6 +3,17 @@ VTK): open a mesh, see its problems in 3D, repair it, and export it.
 
 The program does not need Python.
 
+## What is new in 0.4.14
+
+- Open a ZIP archive: File > Open…, File > Add… or a drop on the window.
+  The program opens all the mesh files in the archive, also in folders
+  and in different formats (an STL, an OBJ and a STEP file in one
+  archive). Each file becomes a body with the name of the file. The
+  program skips the other files (pictures, texts, a ZIP in the ZIP), and
+  the log shows their names. When a mesh file in the archive does not
+  read, the other files open, and the log shows the file and the error.
+  A glTF file in the archive finds its .bin file next to it.
+
 ## What is new in 0.4.13
 
 - The program starts faster. A start window with a progress bar shows
