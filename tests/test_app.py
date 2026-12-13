@@ -1112,6 +1112,7 @@ def part_zip(win):
     formats; other files are skipped; a broken mesh file in the archive
     does not stop the others."""
     import zipfile
+    from meshfix_studio import window as mfa
     print("2g. ZIP archives")
     src = os.path.join(TMP, "zip_src")
     os.makedirs(src, exist_ok=True)
