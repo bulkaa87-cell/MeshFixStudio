@@ -3,6 +3,16 @@ VTK): open a mesh, see its problems in 3D, repair it, and export it.
 
 The program does not need Python.
 
+## What is new in 0.4.15
+
+- MeshFix Web, MeshFix on a phone: open
+  <https://bulkaa87-cell.github.io/MeshFixStudio/> on Android or iPhone.
+  It opens STL, 3MF, OBJ, PLY, OFF, glTF and ZIP archives, shows the
+  problems in 3D, repairs the mesh with the same Rust code as MeshFix
+  Studio (as WebAssembly), and saves or shares STL, 3MF or OBJ. Install it
+  on the Home screen: it then works offline. The files stay on the phone.
+  The release also has the site as MeshFix-Web-0.4.15.zip.
+
 ## What is new in 0.4.14
 
 - Open a ZIP archive: File > Open…, File > Add… or a drop on the window.
