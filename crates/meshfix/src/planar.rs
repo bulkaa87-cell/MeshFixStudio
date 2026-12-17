@@ -1026,7 +1026,7 @@ fn uf_find(p: &mut [u32], mut x: u32) -> u32 {
 /// Overlay of almost coplanar faces in any plane (see above).
 pub fn overlay_contacts(mesh: &mut Mesh) -> ContactReport {
     use rayon::prelude::*;
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Instant::now();
     let mut rep = ContactReport::default();
     CONTACT_LEFT.with(|c| c.borrow_mut().clear());
     mesh.weld_exact();

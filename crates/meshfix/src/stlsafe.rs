@@ -344,7 +344,7 @@ fn make_stl_safe_in(mesh: &mut Mesh, grids: &[f64], body: Option<&[u32]>) -> Stl
     let mut risky: Vec<usize> = Vec::new();
     for _round in 0..48 {
         rep.rounds += 1;
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Instant::now();
         if full {
             used = used_vertices(mesh);
             (pairs, grid) = near_pairs(mesh, &used, ctx.lim);
@@ -557,7 +557,7 @@ fn make_stl_safe_in(mesh: &mut Mesh, grids: &[f64], body: Option<&[u32]>) -> Stl
         }
         // Changes that make a face cross another face (of the same body)
         // go back.
-        let t1 = std::time::Instant::now();
+        let t1 = crate::clock::Instant::now();
         undo_crossing_ops_in(mesh, &mut remap, &cols, &flips, &moves, body);
         rep.t_cross += t1.elapsed().as_secs_f64();
         let kept_cols = cols.iter().filter(|c| remap[c.1 as usize] == c.0).count();
@@ -577,7 +577,7 @@ fn make_stl_safe_in(mesh: &mut Mesh, grids: &[f64], body: Option<&[u32]>) -> Stl
             continue;
         }
         // Only moves: update the grid, then the lists for the next round.
-        let t2 = std::time::Instant::now();
+        let t2 = crate::clock::Instant::now();
         let mut moved: Vec<u32> = Vec::new();
         for &(v, old) in &moves {
             let now = mesh.vertices[v as usize];

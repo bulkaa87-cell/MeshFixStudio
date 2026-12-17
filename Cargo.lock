@@ -199,7 +199,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "foamview"
-version = "0.4.14"
+version = "0.4.15"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -474,13 +474,23 @@ dependencies = [
 
 [[package]]
 name = "meshfix"
-version = "0.4.14"
+version = "0.4.15"
 dependencies = [
  "numpy",
  "pyo3",
  "rayon",
  "robust",
  "spade",
+ "web-time",
+]
+
+[[package]]
+name = "meshfix-wasm"
+version = "0.4.15"
+dependencies = [
+ "js-sys",
+ "meshfix",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1171,6 +1181,16 @@ name = "web-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",

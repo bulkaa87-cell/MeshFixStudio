@@ -23,7 +23,7 @@
 use crate::math::*;
 use crate::mesh::Mesh;
 use rayon::prelude::*;
-use std::time::Instant;
+use crate::clock::Instant;
 
 /// Block edge in cells (the flood fill skips empty blocks).
 const B: usize = 8;

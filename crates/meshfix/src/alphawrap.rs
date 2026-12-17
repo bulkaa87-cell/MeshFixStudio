@@ -38,7 +38,7 @@ use rayon::prelude::*;
 use robust::{orient3d, Coord3D};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
-use std::time::Instant;
+use crate::clock::Instant;
 
 #[derive(Clone, Debug)]
 pub struct WrapOptions {

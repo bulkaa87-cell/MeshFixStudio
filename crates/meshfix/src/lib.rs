@@ -16,6 +16,7 @@ pub mod aabb;
 pub mod alphawrap;
 pub mod arrange;
 pub mod check;
+pub mod clock;
 pub mod decimate;
 pub mod delaunay;
 pub mod folds;
@@ -40,7 +41,8 @@ pub mod volume;
 
 pub use mesh::Mesh;
 use math::*;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::clock::Instant;
 
 /// One step of the repair. `name()` is the id of the step in the report
 /// (ASCII, snake_case). The ids of the older versions (before 0.2.0) are in

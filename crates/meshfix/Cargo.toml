@@ -1,6 +1,6 @@
 [package]
 name = "meshfix"
-version = "0.4.14"
+version = "0.4.15"
 edition = "2021"
 description = "Repair of triangle surface meshes (the result is close to the Windows 3D-model repair), and the geometry check"
 publish = false
@@ -20,6 +20,7 @@ python = ["dep:pyo3", "dep:numpy"]
 [dependencies]
 robust = "1"
 spade = "2"
+web-time = "1"
 rayon = "1"
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"], optional = true }
 numpy = { version = "0.30", optional = true }

@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#16233f">
+<meta name="description" content="Repair triangle meshes (STL, 3MF, OBJ, PLY, OFF, glTF, ZIP) on a phone. The repair of MeshFix Studio, offline in the browser.">
+<title>MeshFix Web</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <img src="icons/icon.svg" alt="" class="logo">
+  <span class="title" data-tr="MeshFix Web">MeshFix Web</span>
+  <span id="version" class="version"></span>
+  <span class="grow"></span>
+  <button id="btn-install" class="ghost" hidden data-tr="Install">Install</button>
+  <button id="btn-lang" class="ghost" data-tr-title="Language">EN</button>
+</header>
+
+<main>
+  <section id="viewer">
+    <canvas id="canvas"></canvas>
+    <div id="empty" class="empty">
+      <p data-tr="Open a mesh: STL, 3MF, OBJ, PLY, OFF, glTF, or a ZIP archive with mesh files.">Open a mesh: STL, 3MF, OBJ, PLY, OFF, glTF, or a ZIP archive with mesh files.</p>
+      <p class="small" data-tr="Works offline. Your files stay on this device.">Works offline. Your files stay on this device.</p>
+      <p class="small drop-hint" data-tr="Drop mesh files or a ZIP archive here">Drop mesh files or a ZIP archive here</p>
+    </div>
+    <div id="busy" class="busy" hidden>
+      <div id="busy-text"></div>
+      <progress id="busy-bar"></progress>
+    </div>
+    <div id="layers" class="layers" hidden>
+      <label class="chip open"><input type="checkbox" data-layer="open" checked><span data-tr="Open edges">Open edges</span> <b id="n-open">0</b></label>
+      <label class="chip nm"><input type="checkbox" data-layer="nm" checked><span data-tr="Non-manifold edges">Non-manifold edges</span> <b id="n-nm">0</b></label>
+      <label class="chip flip"><input type="checkbox" data-layer="flip" checked><span data-tr="Flipped edges">Flipped edges</span> <b id="n-flip">0</b></label>
+    </div>
+  </section>
+
+  <section id="panel">
+    <div class="row actions">
+      <label class="button primary" for="file"><span data-tr="Open">Open</span></label>
+      <input id="file" type="file" multiple hidden>
+      <button id="btn-repair" disabled data-tr="Repair">Repair</button>
+      <button id="btn-undo" disabled data-tr="Undo">Undo</button>
+    </div>
+
+    <div id="status" class="status"></div>
+
+    <details id="sec-problems" open>
+      <summary data-tr="Problems">Problems</summary>
+      <table id="stats"></table>
+    </details>
+
+    <div class="row">
+      <label><span data-tr="Units">Units</span>
+        <select id="units">
+          <option value="0.001">mm</option>
+          <option value="0.01">cm</option>
+          <option value="1">m</option>
+          <option value="0.0254">in</option>
+        </select>
+      </label>
+      <label><span data-tr="Method">Method</span>
+        <select id="method">
+          <option value="meshfix" data-tr="meshfix (12 steps)">meshfix (12 steps)</option>
+          <option value="alphawrap" data-tr="Alpha wrap">Alpha wrap</option>
+          <option value="volume" data-tr="Volume rebuild">Volume rebuild</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="row">
+      <label><span data-tr="Format">Format</span>
+        <select id="format"></select>
+      </label>
+      <button id="btn-save" disabled data-tr="Save">Save</button>
+      <button id="btn-share" disabled hidden data-tr="Share">Share</button>
+    </div>
+
+    <details id="sec-bodies">
+      <summary><span data-tr="Bodies">Bodies</span> <b id="n-bodies"></b></summary>
+      <ul id="bodies"></ul>
+    </details>
+
+    <details id="sec-log">
+      <summary data-tr="Log">Log</summary>
+      <pre id="log"></pre>
+    </details>
+  </section>
+</main>
+
+<div id="toast" class="toast" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

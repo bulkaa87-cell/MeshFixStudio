@@ -1,0 +1,44 @@
+{
+  "name": "MeshFix Web",
+  "short_name": "MeshFix",
+  "description": "Repair triangle meshes (STL, 3MF, OBJ, PLY, OFF, glTF, ZIP) offline: the repair of MeshFix Studio in the browser.",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#11161f",
+  "theme_color": "#16233f",
+  "icons": [
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml" },
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "file_handlers": [
+    {
+      "action": "./",
+      "accept": {
+        "model/stl": [".stl"],
+        "model/3mf": [".3mf"],
+        "model/obj": [".obj"],
+        "application/octet-stream": [".ply", ".off", ".glb"],
+        "model/gltf+json": [".gltf"],
+        "application/zip": [".zip"]
+      }
+    }
+  ],
+  "share_target": {
+    "action": "./share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [
+        {
+          "name": "files",
+          "accept": ["model/stl", "model/3mf", "model/obj", "application/zip", "application/octet-stream", ".stl", ".3mf", ".obj", ".ply", ".off", ".glb", ".gltf", ".zip"]
+        }
+      ]
+    }
+  }
+}

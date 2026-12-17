@@ -324,7 +324,7 @@ pub fn winding_union(mesh: &mut Mesh) -> ArrangeReport {
 }
 
 fn arrange(mesh: &mut Mesh) -> ArrangeReport {
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Instant::now();
     let mut rep = ArrangeReport::default();
     mesh.weld_exact();
     mesh.drop_collapsed();

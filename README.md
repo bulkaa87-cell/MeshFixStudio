@@ -113,6 +113,29 @@ The installers are on the
 
 The program does not need Python.
 
+## MeshFix Web: on a phone
+
+Open <https://bulkaa87-cell.github.io/MeshFixStudio/> on the phone
+(Android or iPhone) or on a tablet. The repair is the Rust code of MeshFix
+Studio (the 12 steps, alpha wrap, volume rebuild) as WebAssembly: it gives
+the same result. The files stay on the device: the page does not send
+them to a server.
+
+- Open: STL, 3MF, OBJ, PLY, OFF, glTF (.glb, .gltf), and ZIP archives with
+  these files. The check shows open edges (red), non-manifold edges
+  (yellow), flipped edges (magenta), inside-out parts and holes.
+- Repair (meshfix, alpha wrap or volume rebuild), Undo, and Save or Share
+  as STL, 3MF or OBJ. Each body is repaired alone.
+- Install it as a program: Android Chrome, «Install» (or the menu, «Add to
+  Home screen»); iPhone Safari, Share, «Add to Home Screen». The installed
+  program works offline. On Android, it is also in the «Share» list of the
+  other apps (for example a file from a messenger), and in «Open with».
+- Not in MeshFix Web: STEP files, Split, the section view, the visual
+  styles, VTK files. Very large meshes need much memory on a phone.
+
+Each release also has the site as `MeshFix-Web-<version>.zip`: any web
+server with HTTPS can serve the folder.
+
 ## First start
 
 The program has no paid code signature. Thus each system asks one time:
@@ -166,6 +189,16 @@ The program, and its test:
     .venv/bin/pyinstaller --noconfirm packaging/pyinstaller/meshfix_studio.spec
     .venv/bin/python tests/test_built_app.py "dist/MeshFix Studio/MeshFix Studio"
 
+MeshFix Web (needs the Rust target `wasm32-unknown-unknown`, the
+`wasm-bindgen` program of the version in `crates/meshfix-wasm/Cargo.toml`,
+and Node.js 20 or newer for the test):
+
+    rustup target add wasm32-unknown-unknown
+    cargo install wasm-bindgen-cli --version 0.2.130 --locked
+    python tools/build_web.py
+    node tests/test_web.mjs build/web
+    python -m http.server -d build/web 8000
+
 GitHub Actions builds the installers for all systems
 (`.github/workflows/build.yml`).
 
@@ -175,6 +208,8 @@ GitHub Actions builds the installers for all systems
 |---|---|
 | `crates/meshfix` | The repair and the geometry check (Rust), and the Python package `meshfix` (wheel `meshfix-core`) |
 | `crates/foamview` | The 3D view (Rust, wgpu), and the Python package `foamview` |
+| `crates/meshfix-wasm` | The repair and the check for the browser (WebAssembly) |
+| `web` | MeshFix Web, the program for phones (HTML, JavaScript, WebGL) |
 | `app` | The window program `meshfix_studio` |
 | `packaging` | PyInstaller, Inno Setup, the macOS disk image, the AppImage |
 | `tests` | The tests |

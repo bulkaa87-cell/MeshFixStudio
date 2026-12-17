@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/meshfix", "crates/foamview"]
+members = ["crates/meshfix", "crates/foamview", "crates/meshfix-wasm"]
 resolver = "2"
 
 [workspace.package]

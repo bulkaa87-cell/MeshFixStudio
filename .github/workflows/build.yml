@@ -6,6 +6,9 @@
 # as workflow artifacts (kept 14 days).
 # A tag v* (for example v0.1.0): the same, then a GitHub Release with the
 # installers and the wheels. OpenFOAM Studio pins the wheels of a release.
+# MeshFix Web (the program for phones, web/ + crates/meshfix-wasm): each
+# run builds and tests it; a tag also puts it on GitHub Pages and adds its
+# folder as a ZIP file to the release.
 
 name: build
 
@@ -219,13 +222,68 @@ jobs:
           path: wheels/*.whl
           retention-days: 14
 
+  web:
+    name: MeshFix Web (phones)
+    needs: rust
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: wasm-bindgen (the version of crates/meshfix-wasm)
+        run: |
+          v=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' crates/meshfix-wasm/Cargo.toml)
+          if ! wasm-bindgen --version 2>/dev/null | grep -q " $v"; then
+            cargo install wasm-bindgen-cli --version "$v" --locked
+          fi
+      - name: Build MeshFix Web
+        run: python3 tools/build_web.py --out build/web
+      - name: Test MeshFix Web (formats, ZIP, the repair in WebAssembly)
+        run: node tests/test_web.mjs build/web
+      - name: Version
+        id: version
+        run: |
+          v=$(python3 -c "import re;print(re.search(r'__version__ = \"([^\"]+)\"', open('app/meshfix_studio/__init__.py').read()).group(1))")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: ZIP of the site
+        run: (cd build && zip -qr "../MeshFix-Web-${{ steps.version.outputs.version }}.zip" web)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: MeshFix-Web-*.zip
+          retention-days: 14
+      - uses: actions/upload-pages-artifact@v3
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          path: build/web
+
+  pages:
+    name: GitHub Pages (MeshFix Web)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: web
+    runs-on: ubuntu-22.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
   release:
     name: GitHub Release
     # Also when a row of the matrix failed: the release then has the
     # installers of the rows that passed, and its notes name the missing
     # systems. Not when the run was cancelled.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
-    needs: build
+    needs: [build, web]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -237,7 +295,7 @@ jobs:
       - name: Release notes and the list of files
         run: |
           mkdir -p release
-          find artifacts -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.whl' \) -exec cp {} release/ \;
+          find artifacts -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.whl' -o -name 'MeshFix-Web-*.zip' \) -exec cp {} release/ \;
           ls -l release
           (cd release && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           # Only the «What is new» section of this version: the notes of

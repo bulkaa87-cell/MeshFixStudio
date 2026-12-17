@@ -631,7 +631,7 @@ fn local_remesh_step(mesh: &mut Mesh, input: &Mesh, tree: &crate::aabb::TriTree,
     if std::env::var_os("MESHFIX_LOCAL_REMESH").is_none() || mesh.triangles.is_empty() {
         return;
     }
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Instant::now();
     let keys: HashSet<[u64; 9]> = (0..input.triangles.len()).map(|f| crate::planar::face_key(input, f)).collect();
     let changed: Vec<bool> =
         (0..mesh.triangles.len()).map(|f| !keys.contains(&crate::planar::face_key(mesh, f))).collect();
@@ -958,7 +958,7 @@ pub fn remove_folded_lids(mesh: &mut Mesh, input: &crate::aabb::TriTree, tol: f6
 
 /// One pass of merge_bodies_winding.
 fn winding_pass(mesh: &mut Mesh) -> (usize, crate::arrange::ArrangeReport) {
-    let t = std::time::Instant::now();
+    let t = crate::clock::Instant::now();
     let before_split = mesh.clone();
     // T12b (test only): the input of the union, for close_inner_folds.
     let fold_input = std::env::var_os("MESHFIX_FOLD_CLOSE").map(|_| mesh.clone());
@@ -1135,7 +1135,7 @@ pub fn remove_flaps(mesh: &mut Mesh) -> usize {
 /// The steps after the winding union: voids, seams (split, fill, seal,
 /// cut out and fill), inverted parts, nested shells.
 pub fn winding_post(mesh: &mut Mesh) {
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Instant::now();
     // A closed shell with a negative volume is a void inside the body. The
     // merge_bodies fills such voids.
     let voids = remove_voids(mesh);
@@ -1275,7 +1275,7 @@ pub fn merge_bodies_report(mesh: &mut Mesh) -> (usize, crate::union::UnionReport
     }
     // Two bodies on one edge are one edge-connected shell that is not
     // closed. After the split each body is a closed shell of its own.
-    let t = std::time::Instant::now();
+    let t = crate::clock::Instant::now();
     // The split must not make more open or non-manifold edges.
     let before_split = mesh.clone();
     let defects = mesh.defect_edges();

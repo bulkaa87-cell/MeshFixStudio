@@ -581,7 +581,7 @@ fn prepare(mesh: &Mesh) -> Option<Prepared> {
     let jm = Mesh::new(moved.clone(), mesh.triangles.clone());
     // 2. Crossing pairs.
     let faces: Vec<u32> = (0..nf as u32).filter(|&f| shell_of[f as usize] != u32::MAX).collect();
-    let t = std::time::Instant::now();
+    let t = crate::clock::Instant::now();
     let vox = VoxelOutside::new(&jm, &faces, voxel_budget(faces.len()));
     dbg_time("voxels", t);
     let mut p = Prepared { shell_of, rank, nv0, orig, moved, crossing: Vec::new(), degenerate: 0, contact: 0, vox };
@@ -613,7 +613,7 @@ fn prepare(mesh: &Mesh) -> Option<Prepared> {
 /// non-manifold edges. Such a curve group (cluster) is then left uncut, and
 /// the union runs again, up to MAX_ROUNDS times.
 pub fn union_shells(mesh: &mut Mesh) -> UnionReport {
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Instant::now();
     let Some(prep) = prepare(mesh) else { return UnionReport::default() };
     dbg_time("prepare", t0);
     let nf = mesh.triangles.len();
@@ -625,7 +625,7 @@ pub fn union_shells(mesh: &mut Mesh) -> UnionReport {
         let mut m = mesh.clone();
         let mut bad = Vec::new();
         let mut protect = Vec::new();
-        let t1 = std::time::Instant::now();
+        let t1 = crate::clock::Instant::now();
         let mut rep = union_round(&mut m, &prep, &excluded, &protected, &mut bad, &mut protect);
         dbg_time("round", t1);
         rep.degenerate = prep.degenerate;
@@ -651,7 +651,7 @@ pub fn union_shells(mesh: &mut Mesh) -> UnionReport {
 }
 
 /// Phase times to stderr when the variable MESHFIX_TIMING is set.
-pub(crate) fn dbg_time(what: &str, t: std::time::Instant) {
+pub(crate) fn dbg_time(what: &str, t: crate::clock::Instant) {
     if std::env::var_os("MESHFIX_TIMING").is_some() {
         eprintln!("meshfix time {what}: {:.3} s", t.elapsed().as_secs_f64());
     }
@@ -675,7 +675,7 @@ fn union_round(
     bad: &mut Vec<Vec<u32>>,
     protect: &mut Vec<u32>,
 ) -> UnionReport {
-    let t_round = std::time::Instant::now();
+    let t_round = crate::clock::Instant::now();
     let mut rep = UnionReport::default();
     let nf = mesh.triangles.len();
     let nv0 = prep.nv0;

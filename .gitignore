@@ -28,3 +28,6 @@ __pycache__/
 missing-*.txt
 compose-*.txt
 *.pdb
+
+# MeshFix Web build output (tools/build_web.py)
+/web/pkg/
